@@ -102,19 +102,37 @@ def make_default_processors(robot=None, teleop=None):
             raise ValueError("Tianji/Pico requires teleop.output_mode=xr")
         if robot.config.kinematics_library is None or robot.config.kinematics_model is None:
             raise ValueError("Tianji/Pico requires robot.kinematics_library and robot.kinematics_model")
+        ik_backend = robot.config.ik_backend
+        kinematics_args = (
+            robot.config.kinematics_library,
+            robot.config.kinematics_model,
+            robot.config.ik_posture_weight,
+        )
+        if ik_backend == "urdf_sqp":
+            from lerobot.robots.tianji.urdf_kinematics import TianjiSqpKinematics
+
+            solver = TianjiSqpKinematics(
+                *kinematics_args,
+                urdf_path=robot.config.kinematics_urdf,
+                wrist_posture_weight=robot.config.ik_wrist_posture_weight,
+            )
+        elif ik_backend == "urdf_qp":
+            from lerobot.robots.tianji.urdf_kinematics import TianjiUrdfKinematics
+
+            solver = TianjiUrdfKinematics(*kinematics_args, urdf_path=robot.config.kinematics_urdf)
+        else:
+            solver = TianjiKinematics(*kinematics_args)
         teleop_action_processor.steps = [
             PicoToTianjiJoints(
                 last_sent_action=lambda: robot.last_sent_action,
+                gripper_endpoints=robot.gripper_endpoints,
                 calibration=(
                     WristCalibration.load(robot.config.pico_wrist_calibration)
                     if robot.config.pico_wrist_calibration
                     else None
                 ),
-                solver=TianjiKinematics(
-                    robot.config.kinematics_library,
-                    robot.config.kinematics_model,
-                    robot.config.ik_posture_weight,
-                ),
+                solver=solver,
+                ik_backend=ik_backend,
                 timeout_s=teleop.config.input_timeout_s,
                 max_target_delta_deg=robot.config.max_target_delta_deg,
                 max_seed_delta_deg=robot.config.ik_max_seed_delta_deg,

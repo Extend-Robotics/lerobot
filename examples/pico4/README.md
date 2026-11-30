@@ -103,6 +103,42 @@ not calibrated physical robot start poses.
 The SDK owns a process-global connection; use one Pico4 or BiPico4 instance per
 process, not two independently connected single-controller instances.
 
+## Tianji IK backend
+
+Set `robot.ik_backend` in the Tianji teleoperate or record JSON config.
+`"native"` is the default. `"urdf_qp"` uses the Gento Sky M6-CCS URDF and
+checks Marvin's coupled J6/J7 limit after each solve. `"urdf_sqp"` optimizes
+the nonlinear flange pose with all seven joint position and velocity limits
+and the exact coupled J6/J7 envelope inside the solve. An unreachable wrist
+target can still yield a feasible command. If constraints conflict and no
+feasible command is found, SQP holds the affected arm at its measured position
+and retries on the next fresh sample with the same clutch anchor.
+
+`configs/tianji_pico_grippers.json` selects SQP and sets the default-posture
+weights to `robot.ik_posture_weight = 0.001` for J1–J5 and
+`robot.ik_wrist_posture_weight = 1.0` for J6–J7. Both weights pull toward the
+Tianji startup posture. Increasing either weight gives posture more priority
+in the wrist tracking objective.
+
+`configs/tianji_pico.json` already specifies `robot.kinematics_urdf`. For other
+presets, set it to `"vendor/gento/Gento_Sky.urdf"` alongside the existing
+`robot.kinematics_library` and `robot.kinematics_model` settings. The latter
+provide the native joint and wrist limits and let startup verify the URDF flange
+frames against the configured Marvin model.
+
+On a new checkout, install the `kinematics` extra for Pinocchio and download the
+validated URDF from the repository root.
+
+```bash
+uv sync --locked --inexact --extra kinematics
+mkdir -p vendor/gento
+curl -fL https://raw.githubusercontent.com/Extend-Robotics/tianji-marvin-description/e6696cae3d95d84d1c14d0028ee267620bad9053/marvin_description/urdf/Gento_Sky/Gento_Sky.urdf \
+  -o vendor/gento/Gento_Sky.urdf
+```
+
+The Tianji preview supports `--replay` with all backends. URDF solves appear
+as `"ik_mode": "urdf_qp"` or `"ik_mode": "urdf_sqp"` in the preview JSONL.
+
 ## Tests
 
 ```bash

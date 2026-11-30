@@ -138,13 +138,15 @@ class Marvin_Robot:  # noqa: N801 - Preserve the vendor wrapper name.
         return self.robot.OnLinkTo(*(int(octet) for octet in octets))
 
     def subscribe(self, dcss: DCSS) -> dict:
-        self.robot.OnGetBuf(ctypes.byref(dcss))
+        self.read_feedback_buffer(dcss)
         return structure2dict(dcss)
 
-    def request_feedback(self) -> None:
+    def read_feedback_buffer(self, dcss: DCSS) -> bool:
+        return self.robot.OnGetBuf(ctypes.byref(dcss))
+
+    def request_feedback(self) -> bool:
         # Send only the SDK header, with zero instructions and no command data.
-        if self.robot.OnClearSet():
-            self.robot.OnSetSend()
+        return self.robot.OnClearSet() and self.robot.OnSetSend()
 
     def clear_faults(self, arms: tuple[str, ...]) -> None:
         self._check(self.robot.OnClearSet(), "clear the command buffer")

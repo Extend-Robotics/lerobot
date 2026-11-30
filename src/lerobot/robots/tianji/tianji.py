@@ -22,16 +22,18 @@ from lerobot.lerobot_types import RobotAction, RobotObservation
 
 from ..config import RobotConfig
 from ..robot import Robot
+from ..tianji_gripper.sdk_control import Dm4310Control, Dm4310GripperConfig
 from ._sdk.fx_robot import Marvin_Robot
 from ._sdk.structure_data import DCSS
 
 # Marvin feedback is ordered arm A (left), then arm B (right).
 JOINT_NAMES = tuple(f"{side}_joint_{i}.pos" for side in ("left", "right") for i in range(1, 8))
-WUJI_START_JOINTS = (55, -65, -70, -60, -30, 0, 0, -55, -65, 70, -60, 30, 0, 0)
+WUJI_START_JOINTS = (85, -45, -70, -95, -30, 0, 0, -85, -45, 70, -95, 30, 0, 0)
 IDLE = 0
 POSITION_FOLLOW = 1
 IMPEDANCE = 3
 FAULT = 100
+TianjiIkBackend = Literal["native", "urdf_qp", "urdf_sqp"]
 WUJI_JOINT_STIFFNESS = (2.0, 2.0, 2.0, 1.6, 1.0, 1.0, 1.0)
 WUJI_JOINT_DAMPING = (0.5, 0.5, 0.5, 0.4, 0.4, 0.4, 0.4)
 
@@ -46,9 +48,15 @@ class TianjiConfig(RobotConfig):
     max_target_delta_deg: float = 180.0
     kinematics_library: Path | None = None
     kinematics_model: Path | None = None
+    kinematics_urdf: Path | None = None
     pico_wrist_calibration: Path | None = None
+    ik_backend: TianjiIkBackend = "native"
     ik_posture_weight: float = 0.0
+    ik_wrist_posture_weight: float = 1.0
     ik_max_seed_delta_deg: float = 15.0
+    enable_grippers_on_connect: bool = False
+    left_gripper: Dm4310GripperConfig | None = None
+    right_gripper: Dm4310GripperConfig | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -56,8 +64,14 @@ class TianjiConfig(RobotConfig):
             raise ValueError(f"Unsupported Tianji control mode: {self.control_mode}")
         if not isfinite(self.max_target_delta_deg) or self.max_target_delta_deg <= 0:
             raise ValueError("max_target_delta_deg must be positive and finite")
+        if self.ik_backend not in ("native", "urdf_qp", "urdf_sqp"):
+            raise ValueError(f"Unsupported Tianji IK backend: {self.ik_backend}")
+        if self.ik_backend != "native" and self.kinematics_urdf is None:
+            raise ValueError(f"Tianji {self.ik_backend} IK requires robot.kinematics_urdf")
         if not isfinite(self.ik_posture_weight) or self.ik_posture_weight < 0:
             raise ValueError("ik_posture_weight must be finite and nonnegative")
+        if not isfinite(self.ik_wrist_posture_weight) or self.ik_wrist_posture_weight < 0:
+            raise ValueError("ik_wrist_posture_weight must be finite and nonnegative")
         if not isfinite(self.ik_max_seed_delta_deg) or self.ik_max_seed_delta_deg <= 0:
             raise ValueError("ik_max_seed_delta_deg must be positive and finite")
 
@@ -72,9 +86,15 @@ class Tianji(Robot):
     name = "tianji"
 
     def __init__(self, config: TianjiConfig):
+        self._gripper_endpoints = {
+            f"{side}_gripper.pos": gripper.endpoints(side)
+            for side, gripper in (("left", config.left_gripper), ("right", config.right_gripper))
+            if gripper is not None
+        }
         super().__init__(config)
         self.config = config
         self._sdk: Marvin_Robot | None = None
+        self._gripper_control: Dm4310Control | None = None
         self._position_control_requested = False
         self._last_action_frames: tuple[int, int] | None = None
         self._last_sent_action: RobotAction | None = None
@@ -86,7 +106,14 @@ class Tianji(Robot):
 
     @property
     def observation_features(self) -> dict[str, type]:
-        return dict.fromkeys(JOINT_NAMES, float)
+        return {
+            **dict.fromkeys(JOINT_NAMES, float),
+            **dict.fromkeys(self.gripper_endpoints, float),
+        }
+
+    @property
+    def gripper_endpoints(self) -> dict[str, tuple[float, float]]:
+        return self._gripper_endpoints.copy()
 
     @property
     def action_features(self) -> dict[str, type]:
@@ -117,6 +144,18 @@ class Tianji(Robot):
                     raise TimeoutError("Tianji did not return joint feedback")
                 sdk.request_feedback()
                 sleep(0.02)
+            motor_ids: dict[Literal["left", "right"], int] = {}
+            if self.config.left_gripper is not None:
+                motor_ids["left"] = self.config.left_gripper.motor_id
+            if self.config.right_gripper is not None:
+                motor_ids["right"] = self.config.right_gripper.motor_id
+            if motor_ids:
+                self._gripper_control = Dm4310Control(sdk, motor_ids)
+                self._gripper_control.seed_feedback(
+                    require_enabled=not read_only and not self.config.enable_grippers_on_connect
+                )
+                if self.config.enable_grippers_on_connect and not read_only:
+                    self._gripper_control.enable_disabled()
             if self.config.clear_faults_on_connect and not read_only:
                 self.clear_faults()
             if self.config.move_to_start_on_connect and not read_only:
@@ -128,6 +167,7 @@ class Tianji(Robot):
     def _move_to_start(self, initial: RobotObservation) -> None:
         """Follow Wuji's quintic joint trajectory and verify both arms arrive."""
         goal = dict(zip(JOINT_NAMES, WUJI_START_JOINTS, strict=True))
+        send_joints = self.send_action if self._gripper_control is None else self._send_joint_action
         began = monotonic()
         while True:
             feedback = self._read_feedback()
@@ -144,8 +184,8 @@ class Tianji(Robot):
             }
             # Allow feedback to lag the nominal trajectory while preserving the driver limit.
             scale = max(1.0, max(map(abs, delta.values())) / (0.8 * self.config.max_target_delta_deg))
-            self.send_action({key: measured[key] + delta[key] / scale for key in JOINT_NAMES})
-            if t == 1 and scale == 1 and error <= 1.0:
+            send_joints({key: measured[key] + delta[key] / scale for key in JOINT_NAMES})
+            if t == 1 and scale == 1 and error <= 10.0:
                 return
             sleep(0.03)
 
@@ -153,7 +193,10 @@ class Tianji(Robot):
         pass
 
     def get_observation(self) -> RobotObservation:
-        return self._joint_positions(self._read_feedback())
+        observation = self._joint_positions(self._read_feedback())
+        if self._gripper_control is not None:
+            observation.update(self._gripper_control.positions())
+        return observation
 
     def _read_feedback(self) -> dict:
         if self._sdk is None:
@@ -199,18 +242,24 @@ class Tianji(Robot):
         self._last_action_frames = None
         feedback = self._read_feedback()
         self._check_arm_state(feedback, IDLE)
-        previous_frames = [output["frame_serial"] for output in feedback["outputs"]]
+        previous_frames = tuple(output["frame_serial"] for output in feedback["outputs"])
         deadline = monotonic() + 2
         while True:
             feedback = self._read_feedback()
             self._check_arm_state(feedback, IDLE)
-            if all(
-                output["frame_serial"] and output["frame_serial"] != previous
-                for previous, output in zip(previous_frames, feedback["outputs"], strict=True)
+            left, right = feedback["outputs"]
+            frames = (left["frame_serial"], right["frame_serial"])
+            if all(frames) and all(
+                current != previous for current, previous in zip(frames, previous_frames, strict=True)
             ):
                 break
             if monotonic() >= deadline:
-                raise TimeoutError("Both Tianji feedback streams must advance before position control")
+                raise TimeoutError(
+                    "Both Tianji feedback streams must advance before position control "
+                    f"(left frame {previous_frames[0]} -> {frames[0]}, "
+                    f"right frame {previous_frames[1]} -> {frames[1]})"
+                )
+            self._sdk.request_feedback()
             sleep(0.01)
         current = self._joint_positions(feedback)
         joints = list(current.values())
@@ -235,11 +284,28 @@ class Tianji(Robot):
     def send_action(self, action: RobotAction) -> RobotAction:
         if self._sdk is None:
             raise ConnectionError("Tianji is disconnected")
+        if action.keys() != self.action_features.keys():
+            raise ValueError("Tianji requires targets for all 14 joints and all configured grippers")
+        gripper_targets = {name: float(action[name]) for name in self._gripper_endpoints}
+        for name, (opened, closed) in self._gripper_endpoints.items():
+            if not min(opened, closed) <= gripper_targets[name] <= max(opened, closed):
+                raise ValueError(f"Tianji target for {name} lies outside its calibrated endpoints")
+        grippers = self._gripper_control
+        if grippers is not None:
+            grippers.positions()
+            grippers.require_enabled()
+        targets = self._send_joint_action({name: float(action[name]) for name in JOINT_NAMES})
+        if grippers is not None:
+            grippers.send_positions(gripper_targets)
+            targets.update(gripper_targets)
+            self._last_sent_action = targets.copy()
+        return targets
+
+    def _send_joint_action(self, targets: dict[str, float]) -> RobotAction:
+        if self._sdk is None:
+            raise ConnectionError("Tianji is disconnected")
         if not self._position_control_requested:
             raise RuntimeError("Call enable_position_control() before sending Tianji actions")
-        if action.keys() != self.action_features.keys():
-            raise ValueError("Tianji requires targets for all 14 joints")
-        targets = {name: float(action[name]) for name in JOINT_NAMES}
         if not all(isfinite(value) for value in targets.values()):
             raise ValueError("Tianji joint targets must be finite")
 
@@ -299,10 +365,15 @@ class Tianji(Robot):
                 self._wait_for_arm_state(IDLE, timeout_s=5 if self._active_state == IMPEDANCE else 2)
         finally:
             try:
-                if self._sdk.release_robot() != 1:
-                    raise OSError("Marvin SDK could not release the Tianji connection")
+                try:
+                    if self._gripper_control is not None:
+                        self._gripper_control.restore_torque()
+                finally:
+                    if self._sdk.release_robot() != 1:
+                        raise OSError("Marvin SDK could not release the Tianji connection")
             finally:
                 self._sdk = None
+                self._gripper_control = None
                 self._position_control_requested = False
                 self._last_action_frames = None
                 self._last_sent_action = None

@@ -63,6 +63,54 @@ def test_start_trajectory_follows_feedback(monkeypatch):
     assert list(positions.values()) == pytest.approx(driver.WUJI_START_JOINTS, abs=1)
 
 
+@pytest.mark.parametrize("stalled_arm", [None, 0, 1])
+def test_activation_requests_fresh_feedback_from_both_arms(monkeypatch, stalled_arm):
+    robot = Tianji(TianjiConfig(robot_ip="127.0.0.1"))
+    sdk = Mock()
+    sdk.connect.return_value = sdk.release_robot.return_value = 1
+    frames = [10, 20]
+    cabinet_state = driver.IDLE
+    clock = [0.0]
+
+    def feedback(_):
+        return {
+            "outputs": [{"frame_serial": frame, "fb_joint_pos": [float(frame)] * 7} for frame in frames],
+            "states": [{"cur_state": cabinet_state, "err_code": 0}] * 2,
+        }
+
+    def request_feedback():
+        for arm in range(2):
+            if arm != stalled_arm:
+                frames[arm] += 1
+
+    def set_state(next_state):
+        nonlocal cabinet_state
+        cabinet_state = next_state
+
+    sdk.subscribe.side_effect = feedback
+    sdk.request_feedback.side_effect = request_feedback
+    sdk.set_arm_state.side_effect = set_state
+    monkeypatch.setattr(driver, "Marvin_Robot", lambda: sdk)
+    monkeypatch.setattr(driver, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(driver, "sleep", lambda dt: clock.__setitem__(0, clock[0] + dt))
+
+    robot.connect()
+    try:
+        if stalled_arm is None:
+            robot.enable_position_control()
+            sdk.request_feedback.assert_called_once_with()
+            sdk.send_joint_positions.assert_called_once_with([11.0] * 7, [21.0] * 7, speed_ratio=10)
+        else:
+            stalled_frame = ("left frame 10 -> 10", "right frame 20 -> 20")[stalled_arm]
+            with pytest.raises(TimeoutError, match=stalled_frame):
+                robot.enable_position_control()
+            sdk.request_feedback.assert_called()
+            sdk.send_joint_positions.assert_not_called()
+            sdk.set_arm_state.assert_not_called()
+    finally:
+        robot.disconnect()
+
+
 @pytest.mark.parametrize("control_mode, state", [("position", 1), ("joint_impedance", 3)])
 def test_activation_configures_control_mode_before_startup(monkeypatch, control_mode, state):
     from unittest.mock import call

@@ -1,0 +1,65 @@
+Marvin control SDK 100343014 (TJ_FX_ROBOT_CONTRL_SDK)
+Apply from the vendor checkout root and force a rebuild since the vendor
+makefile lists only MarvinSDK.cpp as a prerequisite for the shared library.
+
+    git apply /path/to/version-feedback.patch
+    make -BC contrlSDK100343 -f makefile
+
+Install contrlSDK100343/libMarvinSDK.so into the LeRobot Tianji _sdk/lib directory.
+
+--- a/contrlSDK100343/Robot.cpp
++++ b/contrlSDK100343/Robot.cpp
+@@ -663,9 +663,12 @@
+ 
+ 	for (long ii=0;ii<5;ii++)
+ 	{
+-		OnGetIntPara(name, &ctrlSysVers);
+-		printf("system version:%ld\n",ctrlSysVers);
++		long status = OnGetIntPara(name, &ctrlSysVers);
+ 		SLEEP(10);
++		if (status == 0 && ctrlSysVers > 0)
++		{
++			break;
++		}
+ 	}
+ 	// long int cnt = 5;
+ 	// while (cnt > 0)
+@@ -1337,17 +1340,23 @@
+ 	{
+ 		return ret;
+ 	}
++	const bool readingVersion = strcmp(paraName, "VERSION") == 0;
+ 	CRobot::OnSetSend();
+ 	for (i = 0; i < 50; i++)
+ 	{
+ 		SLEEP(2);
+-		long ret_s = m_InsRobot->m_DCSS.m_ParaRetSerial;
++		long ret_s, value;
++		{
++			std::lock_guard<std::mutex> lock(m_InsRobot->m_dcss_mutex);
++			ret_s = m_InsRobot->m_DCSS.m_ParaRetSerial;
++			value = m_InsRobot->m_DCSS.m_ParaValueI;
++		}
+ 		if (ret_s % 100 == serial)
+ 		{
+ 			long ret_v = ret_s / 100;
+ 			if (ret_v == 0)
+ 			{
+-				*retValue = m_InsRobot->m_DCSS.m_ParaValueI;
++				*retValue = value;
+ 			}
+ 			if (m_InsRobot->m_LocalLogTag == true)
+ 			{
+@@ -1361,6 +1370,12 @@
+ 				}
+ 			}
+ 			return ret_v;
++		}
++		// Some cabinets publish a new feedback frame only after a host packet.
++		// Poll with an empty instruction buffer while the VERSION read is pending.
++		if (readingVersion && i % 5 == 4 && OnClearSet())
++		{
++			OnSetSend();
+ 		}
+ 	}
+ 	return -2;

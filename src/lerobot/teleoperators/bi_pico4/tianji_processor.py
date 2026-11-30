@@ -13,7 +13,7 @@ from lerobot.configs import FeatureType, PipelineFeatureType, PolicyFeature
 from lerobot.lerobot_types import RobotAction
 from lerobot.processor import ProcessorStepRegistry, RobotActionProcessorStep, TransitionKey
 from lerobot.robots.tianji.kinematics import TianjiKinematics
-from lerobot.robots.tianji.tianji import JOINT_NAMES
+from lerobot.robots.tianji.tianji import JOINT_NAMES, TianjiIkBackend
 
 from .wrist_calibration import WristCalibration
 from .xr_mapping import ROBOT_FROM_XR, map_xr_wrist_targets, sdk_pose_to_matrix
@@ -71,12 +71,14 @@ class PicoToTianjiJoints(RobotActionProcessorStep):
     solver: TianjiKinematics = field(repr=False)
     last_sent_action: Callable[[], RobotAction | None] | None = field(default=None, repr=False)
     calibration: WristCalibration | None = None
+    gripper_endpoints: dict[str, tuple[float, float]] = field(default_factory=dict)
     timeout_s: float = 0.5
     max_target_delta_deg: float = 2.0
     max_seed_delta_deg: float = 15.0
     grip_enable_threshold: float = 0.5
     grip_disable_threshold: float = 0.3
     clock: Callable[[], float] = field(default=time.monotonic, repr=False)
+    ik_backend: TianjiIkBackend = "native"
     _wrists: list[WristTarget | None] = field(default_factory=lambda: [None, None], init=False)
     _await_release: list[bool] = field(default_factory=lambda: [False, False], init=False)
     _ready: bool = field(default=False, init=False)
@@ -121,6 +123,16 @@ class PicoToTianjiJoints(RobotActionProcessorStep):
         self._grips = np.array([action[f"{side}.grip"] for side in SIDES], dtype=float)
         if not np.isfinite(self._grips).all() or np.any((self._grips < 0) | (self._grips > 1)):
             raise ValueError("Pico grips must be in [0, 1]")
+        gripper_targets = {}
+        for side in SIDES:
+            key = f"{side}_gripper.pos"
+            if key in self.gripper_endpoints:
+                trigger = float(action[f"{side}.trigger"])
+                if not 0.0 <= trigger <= 1.0:
+                    raise ValueError(f"Pico {side} trigger must be in [0, 1]")
+                opened, closed = self.gripper_endpoints[key]
+                angle = (1.0 - trigger) * opened + trigger * closed
+                gripper_targets[key] = min(max(angle, min(opened, closed)), max(opened, closed))
         poses = [
             sdk_pose_to_matrix(np.array([action[f"{side}.{field}"] for field in POSE_FIELDS]))
             for side in SIDES
@@ -139,6 +151,7 @@ class PicoToTianjiJoints(RobotActionProcessorStep):
                 previous = np.array([sent[key] for key in JOINT_NAMES], dtype=float).reshape(2, 7)
         command = measured.copy() if previous is None else previous.copy()
         self.diagnostics = {}
+        use_sqp = self.ik_backend == "urdf_sqp"
         for index, side in enumerate(SIDES):
             wrist = self._wrists[index]
             grip = self._grips[index]
@@ -163,6 +176,9 @@ class PicoToTianjiJoints(RobotActionProcessorStep):
                 self._wrists[index] = None
                 command[index] = current
             else:
+                dt_s = stamp - wrist.stamp
+                if use_sqp and dt_s <= 0:
+                    continue
                 if np.array_equal(wrist.controller, poses[index]) and np.array_equal(
                     wrist.pose, wrist.flange
                 ):
@@ -180,22 +196,38 @@ class PicoToTianjiJoints(RobotActionProcessorStep):
                         @ wrist.flange[:3, :3]
                     )
                     wrist.pose = target
+                else:
+                    target = wrist.update(poses[index], wrist.basis, stamp)
+                if self.calibration is None or self.ik_backend != "native":
+                    step_options = {"dt_s": dt_s} if use_sqp else {}
+                    if use_sqp:
+                        wrist.stamp = stamp
                     candidate = self.solver.solve_local(
-                        index, target, reference, self.max_target_delta_deg * 0.9, measured=current
+                        index,
+                        target,
+                        reference,
+                        self.max_target_delta_deg * 0.9,
+                        measured=current,
+                        **step_options,
                     )
-                    self.diagnostics[side] = {"target": target.tolist(), "ik_mode": "g1_local"}
+                    mode = "g1_local" if self.ik_backend == "native" else self.ik_backend
+                    self.diagnostics[side] = {"target": target.tolist(), "ik_mode": mode}
                     if candidate is not None:
                         self.diagnostics[side]["ik_deg"] = candidate.tolist()
                     else:
-                        self.diagnostics[side]["status"] = "release_to_reengage"
+                        self.diagnostics[side]["status"] = (
+                            "holding_infeasible" if use_sqp else "release_to_reengage"
+                        )
                 else:
-                    target = wrist.update(poses[index], wrist.basis, stamp)
                     seed = wrist.seed if self.last_sent_action is None else reference
                     candidate = self._solve(index, side, target, seed)
                 if candidate is None:
+                    if use_sqp:
+                        command[index] = current
+                        continue
                     self._wrists[index] = None
-                    self._await_release[index] = True
-                    command[index] = current
+                    # self._await_release[index] = True
+                    # command[index] = current
                     logger.warning(
                         "Tianji %s wrist target rejected. Release and re-grip to resume this arm.", side
                     )
@@ -207,7 +239,7 @@ class PicoToTianjiJoints(RobotActionProcessorStep):
                     command[index] = current + delta / max(1.0, np.max(np.abs(delta)) / cap)
         self._check_age(stamp)
         self._command = command
-        return dict(zip(JOINT_NAMES, command.ravel().tolist(), strict=True))
+        return dict(zip(JOINT_NAMES, command.ravel().tolist(), strict=True)) | gripper_targets
 
     def _check_age(self, stamp: float):
         if not 0 <= self.clock() - stamp <= self.timeout_s:
@@ -248,7 +280,8 @@ class PicoToTianjiJoints(RobotActionProcessorStep):
         self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
     ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
         features[PipelineFeatureType.ACTION] = {
-            key: PolicyFeature(type=FeatureType.ACTION, shape=(1,)) for key in JOINT_NAMES
+            key: PolicyFeature(type=FeatureType.ACTION, shape=(1,))
+            for key in (*JOINT_NAMES, *self.gripper_endpoints)
         }
         return features
 

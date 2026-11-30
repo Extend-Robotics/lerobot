@@ -21,6 +21,8 @@ _PNVA = (ct.c_double * 4) * 7
 _BD = (ct.c_double * 3) * 4
 _ZSP = ct.c_double * 6
 _DEFAULT_NORMALS = ((0, -0.5, -0.3), (0, 0.5, -0.3))
+_POSITION_SCALE = np.sqrt(50.0)
+_STEP_SCALE = np.sqrt(0.1)
 
 
 class _IKParameters(ct.Structure):
@@ -95,9 +97,7 @@ class TianjiKinematics:
         """Fit a small joint step to G1D wrist position, rotation and joint continuity costs."""
         if measured is None:
             measured = reference
-        bounds = self._joint_bounds[side]
-        lower = np.maximum(bounds[:, 0], measured - max_step_deg) - reference
-        upper = np.minimum(bounds[:, 1], measured + max_step_deg) - reference
+        lower, upper = self._joint_step_bounds(side, reference, measured, max_step_deg)
         if np.any(lower >= upper):
             return None
 
@@ -108,14 +108,12 @@ class TianjiKinematics:
             current = self.forward(side, reference)
             distance = np.linalg.norm(current[:3, 3] - target[:3, 3])
             angle = Rotation.from_matrix(current[:3, :3] @ target[:3, :3].T).magnitude()
-            # Taper the posture cost inside 1 cm / 5 degrees so a satisfied
-            # wrist target cannot drive null-space motion over successive ticks.
-            posture_scale *= min(1.0, max(distance / 0.01, angle / np.deg2rad(5)))
+            posture_scale = self._tracking_posture_scale(distance, angle)
 
         def residual(step):
             pose = self.forward(side, reference + np.rad2deg(step))
             angular = Rotation.from_matrix(pose[:3, :3] @ target[:3, :3].T).as_rotvec()
-            tracking = np.r_[np.sqrt(50) * (pose[:3, 3] - target[:3, 3]), angular, np.sqrt(0.1) * step]
+            tracking = np.r_[_POSITION_SCALE * (pose[:3, 3] - target[:3, 3]), angular, _STEP_SCALE * step]
             if posture_scale:
                 return np.r_[tracking, posture_scale * (home_error + step)]
             return tracking
@@ -125,9 +123,26 @@ class TianjiKinematics:
         solution = least_squares(residual, initial, bounds=rad_bounds, max_nfev=16, gtol=1e-7)
         if not solution.success or not np.isfinite(solution.x).all():
             return None
+        return self._bounded_wrist_candidate(side, reference, np.rad2deg(solution.x), lower, upper)
+
+    def _joint_step_bounds(
+        self, side: int, reference: np.ndarray, measured: np.ndarray, max_step_deg: float
+    ) -> tuple[np.ndarray, np.ndarray]:
+        bounds = self._joint_bounds[side]
+        lower = np.maximum(bounds[:, 0], measured - max_step_deg) - reference
+        upper = np.minimum(bounds[:, 1], measured + max_step_deg) - reference
+        return lower, upper
+
+    def _tracking_posture_scale(self, distance: float, angle: float) -> float:
+        # A satisfied wrist target should not drive null-space motion over successive ticks.
+        return self._posture_scale * min(1.0, max(distance / 0.01, angle / np.deg2rad(5)))
+
+    def _bounded_wrist_candidate(
+        self, side: int, reference: np.ndarray, step: np.ndarray, lower: np.ndarray, upper: np.ndarray
+    ) -> np.ndarray | None:
         # Respect both polynomials on each side of the M6 wrist envelope.
         for fraction in (1, 0.5, 0.25, 0.125):
-            step_deg = fraction * np.rad2deg(solution.x)
+            step_deg = fraction * step
             if np.any(step_deg < lower - 1e-9) or np.any(step_deg > upper + 1e-9):
                 continue
             candidate = reference + step_deg

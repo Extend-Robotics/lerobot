@@ -17,6 +17,15 @@
 from .config import RobotConfig
 from .robot import Robot
 from .tianji import Tianji, TianjiConfig
+from .tianji_gripper import TianjiGripper, TianjiGripperConfig
 from .utils import make_robot_from_config
 
-__all__ = ["Robot", "RobotConfig", "Tianji", "TianjiConfig", "make_robot_from_config"]
+__all__ = [
+    "Robot",
+    "RobotConfig",
+    "Tianji",
+    "TianjiConfig",
+    "TianjiGripper",
+    "TianjiGripperConfig",
+    "make_robot_from_config",
+]

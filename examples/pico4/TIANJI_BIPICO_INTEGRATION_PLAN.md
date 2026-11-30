@@ -69,6 +69,16 @@ Both execution presets select Marvin joint impedance (state 3, type 1) for start
 
 The teleoperate and record presets clear latched faults on connection and require the cabinet to confirm idle before motion. A persistent fault aborts startup. Set `robot.clear_faults_on_connect=false` to disable automatic clearing. Both presets set `robot.move_to_start_on_connect=true`. With fresh tracking and both grips released, connecting starts physical motion to the Wuji initial joint angles. Tracking begins once measured joints are within 1° of that pose. Set the flag to false to start in place. The preview explicitly requests a read-only connection. For direction checks keep the headset still while moving one controller at a time. The preview uses measured joints at each tick, so its bounded joint outputs represent the next step a live robot would take. After verifying direction and commissioning, use `lerobot-teleoperate --config_path=configs/tianji_pico.json` or `lerobot-record --config_path=configs/tianji_pico_record.json`.
 
+### Pico teleoperation with DM4310 grippers
+
+In `configs/tianji_pico_grippers.json`, replace all four `null` values with measured motor angles in radians. Set `open_rad` for a released trigger and `closed_rad` for a fully pressed trigger on each side. The endpoints can be in either order. The SDK state script reports the motor angle as `gripper.pos`.
+
+Disconnect Apex Robot before running this preset. With `robot.enable_grippers_on_connect=true`, teleoperation enables disabled grippers (status 0), waits for enabled feedback (status 1), and disables the grippers it enabled when disconnecting. A gripper fault stops startup. The arms and grippers use the same Marvin SDK connection. Each trigger controls its gripper independently of the arm grip button.
+
+```bash
+uv run --active --no-sync lerobot-teleoperate --config_path=configs/tianji_pico_grippers.json
+```
+
 An optional calibrated tracking-world mode is available for comparison. Run `python examples/pico4/calibrate_tianji.py` and explicitly set `robot.pico_wrist_calibration` to its output path to select the measured pivots, forward stroke and native Marvin IK path. With the supplied presets this option is disabled.
 
 [config]: https://github.com/wuji-technology/wuji-hand-teleop/blob/647801345a6a27dec5cbf56280ce63bb8b2f6a32/src/output_devices/tianji_world_output/config/tianji_robot.yaml

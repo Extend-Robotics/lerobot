@@ -1,0 +1,21 @@
+{
+  "robot": {
+    "type": "tianji",
+    "control_mode": "joint_impedance",
+    "ik_backend": "urdf_sqp",
+    "ik_posture_weight": 0.001,
+    "ik_wrist_posture_weight": 1.0,
+    "clear_faults_on_connect": true,
+    "move_to_start_on_connect": true,
+    "robot_ip": "6.6.7.190",
+    "kinematics_urdf": "vendor/gento/Gento_Sky.urdf",
+    "kinematics_library": "vendor/wuji-hand-teleop/src/output_devices/tianji_output/tianji_output/_internal/lib/libKine.so",
+    "kinematics_model": "vendor/wuji-hand-teleop/src/output_devices/tianji_world_output/tianji_world_output/config/ccs_m6.MvKDCfg",
+    "enable_grippers_on_connect": true,
+    "left_gripper": {"motor_id": 1, "open_rad": 0.0, "closed_rad": 1.4},
+    "right_gripper": {"motor_id": 2, "open_rad": 0.0, "closed_rad": 1.4}
+  },
+  "teleop": {"type": "bi_pico4", "output_mode": "xr", "input_timeout_s": 0.5},
+  "fps": 50,
+  "display_data": false
+}
