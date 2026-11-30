@@ -28,7 +28,7 @@ from ._sdk.structure_data import DCSS
 
 # Marvin feedback is ordered arm A (left), then arm B (right).
 JOINT_NAMES = tuple(f"{side}_joint_{i}.pos" for side in ("left", "right") for i in range(1, 8))
-WUJI_START_JOINTS = (85, -45, -70, -95, -30, 0, 0, -85, -45, 70, -95, 30, 0, 0)
+WUJI_START_JOINTS = (85, -65, -70, -95, -30, 0, 0, -85, -65, 70, -95, 30, 0, 0)
 IDLE = 0
 POSITION_FOLLOW = 1
 IMPEDANCE = 3
