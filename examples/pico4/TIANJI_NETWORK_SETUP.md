@@ -5,6 +5,7 @@ Use this guide to connect a Tianji Marvin Pro cabinet to a Linux workstation, ve
 - [Workstation setup](#workstation-setup)
 - [Ethernet setup](#ethernet-setup)
 - [Hardware checks](#hardware-checks)
+- [Three-camera JPEG server](#three-camera-jpeg-server)
 - [Pico 4 service and USB connection](#pico-4-service-and-usb-connection)
 - [Pico 4 preview](#pico-4-preview)
 - [Teleoperation and recording](#teleoperation-and-recording)
@@ -116,6 +117,84 @@ uv run --no-sync python -m lerobot.robots.tianji_gripper.check_state \
 
 The checker subscribes to `/tj/info/gripper_feedback_L` and `/tj/info/gripper_feedback_R` by default. It prints the first three Apex feedback values as `gripper.pos`, `gripper.vel`, and `gripper.effort`, in the units provided by Apex Tool. If feedback times out, check that both topics are visible with `ros2 topic list`, then confirm the namespace, DDS domain, and that Apex Tool is publishing for the selected side.
 
+## Three-camera JPEG server
+
+Run the publisher on `vision` (Jetson, `6.6.7.100`). It needs system Python 3.10+, PyGObject, the GStreamer bindings and plugins, and pyzmq. It runs independently of LeRobot, Apex and the robot command loop. The PUB socket is unauthenticated. Keep it on the dedicated robot network.
+
+Copy both files from the LeRobot repository root on the workstation. Adjust the SSH login if needed.
+
+```bash
+ssh nvidia@6.6.7.100 'mkdir -p ~/tianji-camera'
+scp src/lerobot/cameras/zmq/{tianji_server,protocol}.py nvidia@6.6.7.100:~/tianji-camera/
+ssh nvidia@6.6.7.100
+```
+
+On the Jetson, stop Apex Camera and close any other camera viewers. After each boot, follow the [Gento camera initialization instructions](https://docs.gentorobotics.ai/software/cameras/). On the Orin, run the following once if the cameras have not yet been initialized.
+
+```bash
+cd /home/nvidia/cam_geac
+./rb_camera.sh init
+sleep 20
+```
+
+Check dependencies and make a short capture on the Jetson. The output directory must be new.
+
+```bash
+cd ~/tianji-camera
+/usr/bin/python3 -c 'import gi, zmq; gi.require_version("Gst", "1.0")'
+for plugin in nvarguscamerasrc nvvidconv nvjpegenc appsink; do gst-inspect-1.0 "$plugin" >/dev/null || break; done
+/usr/bin/python3 tianji_server.py --duration 10 --output check-01
+```
+
+Inspect the three JPEGs in `check-01` for orientation and identity. **The default order of CSI 0, 4, 5 for head, left wrist, right wrist is provisional.** If the wrists are reversed, use `--ids 0 5 4`. The publisher leaves each view in sensor orientation. Confirm these choices before using the images for inference or recording.
+
+Start continuous publishing with the verified order. Use Ctrl+C or SIGTERM to release the cameras.
+
+```bash
+/usr/bin/python3 tianji_server.py --ids 0 4 5
+```
+
+The server prints `Ready` after publishing the first complete set. It exits on a pipeline error or after 30 seconds without a set (`--timeout`). Each Argus branch captures 2560×1984 at 30 FPS in mode 0, scales to 640×496 and encodes at quality 85. Use `--width`, `--height` and `--quality` to tune output. Compare the [Jetson JPEG encoder](https://docs.nvidia.com/jetson/archives/r36.4.4/DeveloperGuide/SD/Multimedia/AcceleratedGstreamer.html) with `--encoder jpegenc` for software encoding. Both paths use Jetson scaling.
+
+For a timed trial, add `--duration 600 --output trial-01`. The timer starts at the first complete set. The server writes one sample per view, per-set timestamps and encoder timings to `sets.csv`, and totals to `report.json` on exit. Camera counters include startup. `queue_overruns` counts raw queue overruns and `overflows` counts encoded frames evicted before matching. The publisher drops unmatched frames, never reuses a frame, and expires old frames after 150 ms (`--expiry-ms`). The default maximum spread is 15 ms (`--skew-ms`) in pipeline running time. This measures pipeline timing, not physical exposure alignment.
+
+### Camera frame-rate limit
+
+On the tested Tianji, Argus lists only 2560×1984 modes at 30 FPS for CSI 0, 4 and 5. The 50 FPS trial on `vision` stopped before publishing a set because the requested rate exceeded the supported rate. Run this camera configuration at 30 FPS.
+
+```bash
+/usr/bin/python3 tianji_server.py --fps 30 --sensor-mode 0
+```
+
+The workstation command loop can run at 50 Hz by reading the latest complete camera set and enforcing a freshness limit. A set may be used on more than one command tick. Record each received set once with its original timestamps.
+
+If the camera hardware or driver changes, print the available modes for each CSI input using the known 30 FPS configuration while the publisher is stopped.
+
+```bash
+for tianji_csi in 0 4 5; do
+  printf '\nCSI %s\n' "$tianji_csi"
+  timeout 10s gst-launch-1.0 -q nvarguscamerasrc sensor-id="$tianji_csi" sensor-mode=0 num-buffers=3 \
+    ! 'video/x-raw(memory:NVMM),width=2560,height=1984,format=NV12,framerate=30/1' \
+    ! fakesink sync=false
+done
+```
+
+If all three inputs offer a common resolution at 50 FPS or higher, try `--fps 50 --sensor-mode -1` with its `--capture-width` and `--capture-height`. Use `--duration 30 --output trial-50hz` and check each camera's `capture_fps` and `encode_fps`, plus the overall `sets_per_second` in the report. The JPEG size is controlled separately by `--width` and `--height`.
+
+### Wire format for the workstation
+
+Connect a ZeroMQ SUB socket to `tcp://6.6.7.100:5556` and subscribe to `SET_TOPIC` (`b"tianji\0"`) from [protocol.py](../../src/lerobot/cameras/zmq/protocol.py). Pass each single-part message to `unpack_frame_set`. The existing single-camera `ZMQCamera` uses a different format. The new set format uses network byte order.
+
+| Part | Python struct | Contents |
+| --- | --- | --- |
+| Header after topic | `!4s16sQQQ` | `LZS1`, session UUID bytes, set sequence, publish Unix ns, current pipeline running ns |
+| Three descriptors | `!BBQQHHI` each | Role index (0 head, 1 left, 2 right), CSI ID, source sequence, capture running ns, width, height, JPEG byte length |
+| Payload | Raw bytes | Three JPEGs in descriptor order |
+
+Estimate the capture time on the publisher's wall clock with `publish_ns - running_ns + frame.pts_ns`. Measure the offset between hosts before comparing with workstation timestamps. Track sequence gaps within each session and clear previous images when the session changes. PUB may drop messages for slow subscribers. Published totals alone cannot verify receipt. Validate the expected CSI IDs, dimensions and successful decode of all three JPEGs before accepting an observation.
+
+For a local smoke test without Jetson hardware, run `python3 src/lerobot/cameras/zmq/tianji_server.py --test-pattern --duration 10` from the repository root with GStreamer, PyGObject and pyzmq installed. This uses software test sources and binds to loopback by default.
+
 ## Pico 4 service and USB connection
 
 ### Start the PC service on the workstation
@@ -207,5 +286,23 @@ Review the dataset name, task description, and episode settings in [the recordin
 ```bash
 uv run --no-sync lerobot-record --config_path=configs/tianji_pico_record.json
 ```
+
+### Record with both grippers and three cameras
+
+Start the [JPEG server](#three-camera-jpeg-server) on vision and connect XRoboToolkit to the [Pico workstation service](#pico-4-service-and-usb-connection). Leave both arm grips released during startup. Check the calibrated gripper endpoints, camera IDs, and task description in the [recording preset](../../configs/tianji_pico_grippers_record.json).
+
+For a short local recording, run this from the LeRobot checkout.
+
+```bash
+uv run --no-sync lerobot-record \
+  --config_path=configs/tianji_pico_grippers_record.json \
+  --dataset.single_task="Describe the task you will demonstrate" \
+  --dataset.num_episodes=1 \
+  --dataset.episode_time_s=10
+```
+
+The preset targets 50 Hz Pico control with nominal 30 FPS dataset playback. Each saved row uses a new camera set, arm and gripper feedback from the recording tick, and the action sent on that tick. The recorder preserves sensor orientation. It logs skipped camera sequences and stops on stale camera data. The dataset stays local with three image columns, 14 arm joints and two gripper positions. To see the feeds during recording, add `--display_data=true`.
+
+The dataset's `tianji.camera_session` and `tianji.camera_timing` fields preserve camera sequences, capture timestamps and workstation read and send times. Use the [clock mapping](#wire-format-for-the-workstation) and a measured offset between hosts for capture-to-state timing checks.
 
 Use Ctrl+C to end teleoperation or to exit the recorder early. See the [Tianji and BiPico4 integration plan](TIANJI_BIPICO_INTEGRATION_PLAN.md) for kinematics, controller mapping, and the optional wrist calibration workflow.

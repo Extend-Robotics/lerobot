@@ -18,6 +18,7 @@ from pathlib import Path
 from time import monotonic, sleep
 from typing import Literal
 
+from lerobot.cameras.zmq.tianji_receiver import TianjiCameraReceiver, TianjiCameraSetConfig
 from lerobot.lerobot_types import RobotAction, RobotObservation
 
 from ..config import RobotConfig
@@ -57,6 +58,7 @@ class TianjiConfig(RobotConfig):
     enable_grippers_on_connect: bool = False
     left_gripper: Dm4310GripperConfig | None = None
     right_gripper: Dm4310GripperConfig | None = None
+    camera_set: TianjiCameraSetConfig | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -93,6 +95,7 @@ class Tianji(Robot):
         }
         super().__init__(config)
         self.config = config
+        self.camera_set = TianjiCameraReceiver(config.camera_set) if config.camera_set else None
         self._sdk: Marvin_Robot | None = None
         self._gripper_control: Dm4310Control | None = None
         self._position_control_requested = False
@@ -105,7 +108,14 @@ class Tianji(Robot):
         return None if self._last_sent_action is None else self._last_sent_action.copy()
 
     @property
-    def observation_features(self) -> dict[str, type]:
+    def observation_features(self) -> dict[str, type | tuple[int, int, int]]:
+        return {
+            **self.action_features,
+            **(self.camera_set.config.image_features if self.camera_set else {}),
+        }
+
+    @property
+    def action_features(self) -> dict[str, type]:
         return {
             **dict.fromkeys(JOINT_NAMES, float),
             **dict.fromkeys(self.gripper_endpoints, float),
@@ -114,10 +124,6 @@ class Tianji(Robot):
     @property
     def gripper_endpoints(self) -> dict[str, tuple[float, float]]:
         return self._gripper_endpoints.copy()
-
-    @property
-    def action_features(self) -> dict[str, type]:
-        return self.observation_features
 
     @property
     def is_connected(self) -> bool:
@@ -133,11 +139,13 @@ class Tianji(Robot):
     def connect(self, calibrate: bool = True, *, read_only: bool = False) -> None:
         if self.is_connected:
             raise ConnectionError("Tianji is already connected")
-        sdk = Marvin_Robot()
-        if sdk.connect(self.config.robot_ip) != 1:
-            raise ConnectionError(f"Marvin SDK could not connect to {self.config.robot_ip}")
-        self._sdk = sdk
         try:
+            if self.camera_set is not None:
+                self.camera_set.connect()
+            sdk = Marvin_Robot()
+            if sdk.connect(self.config.robot_ip) != 1:
+                raise ConnectionError(f"Marvin SDK could not connect to {self.config.robot_ip}")
+            self._sdk = sdk
             deadline = monotonic() + 2
             while not all(output["frame_serial"] for output in sdk.subscribe(DCSS())["outputs"]):
                 if monotonic() >= deadline:
@@ -193,6 +201,12 @@ class Tianji(Robot):
         pass
 
     def get_observation(self) -> RobotObservation:
+        observation = self.get_state_observation()
+        if self.camera_set is not None:
+            observation.update(self.camera_set.latest().images)
+        return observation
+
+    def get_state_observation(self) -> RobotObservation:
         observation = self._joint_positions(self._read_feedback())
         if self._gripper_control is not None:
             observation.update(self._gripper_control.positions())
@@ -278,7 +292,7 @@ class Tianji(Robot):
             self._sdk.select_joint_impedance()
             sleep(0.5)
             self._check_arm_state(self._read_feedback(), IMPEDANCE)
-            current = self.get_observation()
+            current = self.get_state_observation()
         return current
 
     def send_action(self, action: RobotAction) -> RobotAction:
@@ -356,6 +370,13 @@ class Tianji(Robot):
                 return
 
     def disconnect(self) -> None:
+        try:
+            self._disconnect_robot()
+        finally:
+            if self.camera_set is not None:
+                self.camera_set.disconnect()
+
+    def _disconnect_robot(self) -> None:
         if self._sdk is None:
             return
         try:

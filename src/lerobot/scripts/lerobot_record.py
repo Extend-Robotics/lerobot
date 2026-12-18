@@ -99,6 +99,7 @@ from lerobot.cameras.opencv import OpenCVCameraConfig  # noqa: F401
 from lerobot.cameras.reachy2_camera import Reachy2CameraConfig  # noqa: F401
 from lerobot.cameras.realsense import RealSenseCameraConfig  # noqa: F401
 from lerobot.cameras.zmq import ZMQCameraConfig  # noqa: F401
+from lerobot.cameras.zmq.tianji_receiver import CAMERA_SET_FEATURES, CameraSet
 from lerobot.common.control_utils import sanity_check_dataset_robot_compatibility
 from lerobot.configs import parser
 from lerobot.configs.dataset import DatasetRecordConfig
@@ -187,12 +188,19 @@ class RecordConfig:
     display_port: int | None = None
     # Whether to display compressed (JPEG) images instead of raw frames
     display_compressed_images: bool = False
+    # With the Tianji JPEG set stream, Pico control has its own cadence.
+    control_fps: int | None = None
     # Use vocal synthesis to read events.
     play_sounds: bool = True
     # Resume recording on an existing dataset.
     resume: bool = False
 
     def __post_init__(self):
+        if self.control_fps is not None:
+            if not isinstance(self.robot, tianji.TianjiConfig) or self.robot.camera_set is None:
+                raise ValueError("control_fps requires a Tianji camera_set")
+            if self.control_fps < self.dataset.fps:
+                raise ValueError("control_fps must be at least dataset.fps")
         if self.teleop is None:
             raise ValueError(
                 "A teleoperator is required for recording. "
@@ -259,7 +267,9 @@ def record_loop(
     call gets a private timer: identical pacing and identical slow-loop warnings, just
     no end-of-run summary, since a single phase has no run to summarise.
     """
-    if dataset is not None and dataset.fps != fps:
+    tianji_robot = robot if isinstance(robot, tianji.Tianji) and robot.camera_set is not None else None
+    camera_receiver = tianji_robot.camera_set if tianji_robot is not None and dataset is not None else None
+    if dataset is not None and camera_receiver is None and dataset.fps != fps:
         raise ValueError(f"The dataset fps should be equal to requested fps ({dataset.fps} != {fps}).")
     if control_time_s is None:
         raise ValueError("`control_time_s` is required: it is how long the loop runs.")
@@ -300,6 +310,10 @@ def record_loop(
     no_action_count = 0
     first_recorded_frame = True
     timestamp = 0.0
+    last_camera_set: CameraSet | None = None
+    episode_start_ns = time.monotonic_ns()
+    if camera_receiver is not None:
+        camera_receiver.clear_queue()
     start_episode_t = time.perf_counter()
     while timestamp < control_time_s:
         # Checked before `tick()`: this iteration is not a control tick, so it should not
@@ -310,15 +324,34 @@ def record_loop(
 
         timer.tick()
 
+        camera_set = None
+        state_read_ns = 0
         with timer.section("observe"):
-            # Get robot observation
-            obs = robot.get_observation()
+            try:
+                if camera_receiver is not None and tianji_robot is not None:
+                    camera_set = camera_receiver.next_set()
+                    if camera_set is not None and camera_set.received_ns < episode_start_ns:
+                        camera_set = None
+                    obs = tianji_robot.get_state_observation()
+                    if camera_set is not None:
+                        state_read_ns = time.time_ns()
+                        obs.update(camera_set.images)
+                elif tianji_robot is not None and not display_data:
+                    obs = tianji_robot.get_state_observation()
+                else:
+                    obs = robot.get_observation()
+            except (TimeoutError, ConnectionError):
+                if tianji_robot is not None:
+                    # Release arm control before the dataset finishes flushing.
+                    tianji_robot.disconnect()
+                raise
 
+        write_frame = dataset is not None and (camera_receiver is None or camera_set is not None)
         with timer.section("process_obs"):
             # Applies a pipeline to the raw robot observation, default is IdentityProcessor
             obs_processed = robot_observation_processor(obs)
 
-            if dataset is not None:
+            if dataset is not None and write_frame:
                 observation_frame = build_dataset_frame(dataset.features, obs_processed, prefix=OBS_STR)
 
         with timer.section("teleop"):
@@ -367,11 +400,12 @@ def record_loop(
             # so action actually sent is saved in the dataset. action = postprocessor.process(action)
             # TODO(steven, pepijn, adil): we should use a pipeline step to clip the action, so the sent action is the action that we input to the robot.
             _sent_action = robot.send_action(robot_action_to_send)
+            action_send_ns = time.time_ns() if camera_set is not None else 0
             if isinstance(_sent_action, dict) and _sent_action.keys() == action_values.keys():
                 action_values = _sent_action
 
         # Write to dataset
-        if dataset is not None:
+        if dataset is not None and write_frame:
             with timer.section("record"):
                 initializing_video = first_recorded_frame and bool(dataset.meta.video_keys)
                 if initializing_video:
@@ -381,6 +415,18 @@ def record_loop(
                     robot.hold_position()
                 action_frame = build_dataset_frame(dataset.features, action_values, prefix=ACTION)
                 frame = {**observation_frame, **action_frame, "task": single_task}
+                if camera_set is not None:
+                    if last_camera_set is not None:
+                        previous, current = last_camera_set.batch, camera_set.batch
+                        if previous.session != current.session:
+                            logging.warning("Tianji camera publisher restarted during recording")
+                        elif current.sequence != previous.sequence + 1:
+                            logging.warning(
+                                "Tianji recording skipped %s camera sets",
+                                current.sequence - previous.sequence - 1,
+                            )
+                    last_camera_set = camera_set
+                    frame.update(camera_set.recording_frame(state_read_ns, action_send_ns))
                 for step in teleop_action_processor.steps:
                     frame.update(getattr(step, "recording_frame", {}))
                 dataset.add_frame(frame)
@@ -456,6 +502,9 @@ def record(
 
     for step in teleop_action_processor.steps:
         dataset_features.update(getattr(step, "recording_features", {}))
+    if isinstance(robot, tianji.Tianji) and robot.camera_set is not None:
+        dataset_features.update(CAMERA_SET_FEATURES)
+    num_cameras = sum(feature["dtype"] in ("image", "video") for feature in dataset_features.values())
 
     dataset = None
     listener = None
@@ -463,11 +512,11 @@ def record(
     # than one episode's slice of it.  The reset phases below deliberately run on their
     # own private timers: they write no frames, so folding their ticks in would dilute
     # every number that answers "did I record at `fps`?".
-    timer = CycleTimer(cfg.dataset.fps)
+    control_fps = cfg.control_fps or cfg.dataset.fps
+    timer = CycleTimer(control_fps)
 
     try:
         if cfg.resume:
-            num_cameras = len(robot.cameras) if hasattr(robot, "cameras") else 0
             dataset = LeRobotDataset.resume(
                 cfg.dataset.repo_id,
                 root=cfg.dataset.root,
@@ -492,7 +541,6 @@ def record(
                     "lerobot-record is for data collection only. Use lerobot-rollout for policy deployment."
                 )
             cfg.dataset.stamp_repo_id()
-            num_cameras = len(robot.cameras)  # type: ignore[attr-defined]
             dataset = LeRobotDataset.create(
                 cfg.dataset.repo_id,
                 cfg.dataset.fps,
@@ -542,7 +590,7 @@ def record(
                 record_loop(
                     robot=robot,
                     events=events,
-                    fps=cfg.dataset.fps,
+                    fps=control_fps,
                     teleop_action_processor=teleop_action_processor,
                     robot_action_processor=robot_action_processor,
                     robot_observation_processor=robot_observation_processor,
@@ -572,7 +620,7 @@ def record(
                     record_loop(
                         robot=robot,
                         events=events,
-                        fps=cfg.dataset.fps,
+                        fps=control_fps,
                         teleop_action_processor=teleop_action_processor,
                         robot_action_processor=robot_action_processor,
                         robot_observation_processor=robot_observation_processor,
