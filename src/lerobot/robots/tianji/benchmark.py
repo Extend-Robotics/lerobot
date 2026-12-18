@@ -129,7 +129,7 @@ def main() -> None:
     parser.add_argument("--robot-ip", default="6.6.7.190", help="Cabinet hostname or IPv4 address")
     parser.add_argument("--seconds", type=float, default=30.0, help="Measurement window (default 30)")
     parser.add_argument(
-        "--rate-hz", type=float, default=50.0, help="Feedback requests per second (default 50)"
+        "--rate-hz", type=float, default=100.0, help="Feedback requests per second (default 50)"
     )
     parser.add_argument(
         "--poll-ms", type=float, default=1.0, help="Maximum requested sleep between polls (default 1)"
