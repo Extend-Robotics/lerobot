@@ -21,6 +21,7 @@ importing from here directly. Requires the ``viz`` extra (``pip install 'lerobot
 
 import numbers
 import os
+import sys
 
 import numpy as np
 
@@ -49,6 +50,17 @@ def init_rerun(
         port: Optional port for connecting to a Rerun server.
     """
 
+    connect_remote = bool(ip and port)
+    if (
+        not connect_remote
+        and sys.platform.startswith("linux")
+        and not any(os.environ.get(key) for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"))
+    ):
+        raise RuntimeError(
+            "The local Rerun viewer needs a graphical session. "
+            "Use --display_data=false in this terminal or configure a remote viewer."
+        )
+
     require_package("rerun-sdk", extra="viz", import_name="rerun")
     import rerun as rr
 
@@ -59,7 +71,7 @@ def init_rerun(
     os.environ["RERUN_FLUSH_NUM_BYTES"] = batch_size
     rr.init(session_name)
     memory_limit = os.getenv("LEROBOT_RERUN_MEMORY_LIMIT", "10%")
-    if ip and port:
+    if connect_remote:
         rr.connect_grpc(url=f"rerun+http://{ip}:{port}/proxy")
     else:
         rr.spawn(memory_limit=memory_limit)

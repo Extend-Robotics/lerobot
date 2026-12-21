@@ -137,6 +137,13 @@ cd /home/nvidia/cam_geac
 sleep 20
 ```
 
+The launch commands below use `/usr/bin/python3` on `vision`. If that interpreter reports `No module named 'zmq'`, install the Ubuntu system package on `vision`.
+
+```bash
+sudo apt-get install python3-zmq
+/usr/bin/python3 -c 'import zmq; print(zmq.__version__)'
+```
+
 Check dependencies and make a short capture on the Jetson. The output directory must be new.
 
 ```bash
@@ -146,7 +153,7 @@ for plugin in nvarguscamerasrc nvvidconv nvjpegenc appsink; do gst-inspect-1.0 "
 /usr/bin/python3 tianji_server.py --duration 10 --output check-01
 ```
 
-Inspect the three JPEGs in `check-01` for orientation and identity. **The default order of CSI 0, 4, 5 for head, left wrist, right wrist is provisional.** If the wrists are reversed, use `--ids 0 5 4`. The publisher leaves each view in sensor orientation. Confirm these choices before using the images for inference or recording.
+Inspect the three JPEGs in `check-01` to confirm camera identity. **The default order of CSI 0, 4, 5 for head, left wrist, right wrist is provisional.** If the wrists are reversed, use `--ids 0 5 4`. The publisher saves JPEGs in sensor orientation. The LeRobot receiver rotates all three views 180° after decoding.
 
 Start continuous publishing with the verified order. Use Ctrl+C or SIGTERM to release the cameras.
 
@@ -301,7 +308,9 @@ uv run --no-sync lerobot-record \
   --dataset.episode_time_s=10
 ```
 
-The preset targets 50 Hz Pico control with nominal 30 FPS dataset playback. Each saved row uses a new camera set, arm and gripper feedback from the recording tick, and the action sent on that tick. The recorder preserves sensor orientation. It logs skipped camera sequences and stops on stale camera data. The dataset stays local with three image columns, 14 arm joints and two gripper positions. To see the feeds during recording, add `--display_data=true`.
+The preset targets 50 Hz Pico control with nominal 30 FPS dataset playback. Each saved row uses a new camera set with upright images, arm and gripper feedback from the recording tick, and the action sent on that tick. The recorder logs skipped camera sequences and stops on stale camera data. The dataset stays local with three image columns, 14 arm joints and two gripper positions.
+
+To open the live Rerun viewer, run from a graphical desktop terminal and add `--display_data=true`. In a headless SSH terminal, keep `--display_data=false`. The camera frames are still saved to the dataset.
 
 The dataset's `tianji.camera_session` and `tianji.camera_timing` fields preserve camera sequences, capture timestamps and workstation read and send times. Use the [clock mapping](#wire-format-for-the-workstation) and a measured offset between hosts for capture-to-state timing checks.
 

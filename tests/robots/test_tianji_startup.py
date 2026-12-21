@@ -111,6 +111,45 @@ def test_activation_requests_fresh_feedback_from_both_arms(monkeypatch, stalled_
         robot.disconnect()
 
 
+@pytest.mark.parametrize("stalled_arm", ["left", "right"])
+def test_repeated_feedback_warns_and_sends_action(stalled_arm: str, caplog: pytest.LogCaptureFixture) -> None:
+    robot = Tianji(TianjiConfig(robot_ip="127.0.0.1"))
+    sdk = Mock()
+    robot._sdk = sdk
+    robot._position_control_requested = True
+    outputs = [{"frame_serial": 1, "fb_joint_pos": [0.0] * 7} for _ in range(2)]
+    sdk.subscribe.return_value = {
+        "outputs": outputs,
+        "states": [{"cur_state": driver.POSITION_FOLLOW, "err_code": 0}] * 2,
+    }
+    robot.send_action(dict.fromkeys(driver.JOINT_NAMES, 0.0))
+    outputs[1 if stalled_arm == "left" else 0]["frame_serial"] += 1
+    robot.send_action(dict.fromkeys(driver.JOINT_NAMES, 1.0))
+
+    assert caplog.messages == [f"Tianji {stalled_arm} feedback did not advance since the previous command"]
+    sdk.send_joint_positions.assert_called_with([1.0] * 7, [1.0] * 7)
+
+
+def test_joint_targets_clip_relative_to_feedback(caplog: pytest.LogCaptureFixture) -> None:
+    robot = Tianji(TianjiConfig(robot_ip="127.0.0.1", max_target_delta_deg=2))
+    sdk = Mock()
+    robot._sdk = sdk
+    robot._position_control_requested = True
+    sdk.subscribe.return_value = {
+        "outputs": [{"frame_serial": 1, "fb_joint_pos": [pos] * 7} for pos in (10.0, -5.0)],
+        "states": [{"cur_state": driver.POSITION_FOLLOW, "err_code": 0}] * 2,
+    }
+    action = dict(zip(driver.JOINT_NAMES, [20.0, 8.0] + [11.0] * 5 + [-20.0, -3.0] + [-4.0] * 5, strict=True))
+    expected = action | {"left_joint_1.pos": 12.0, "right_joint_1.pos": -7.0}
+
+    assert robot.send_action(action) == expected
+    assert robot.last_sent_action == expected
+    sdk.send_joint_positions.assert_called_once_with([12.0, 8.0] + [11.0] * 5, [-7.0, -3.0] + [-4.0] * 5)
+    assert len(caplog.messages) == 2
+    assert "left_joint_1.pos" in caplog.messages[0]
+    assert "right_joint_1.pos" in caplog.messages[1]
+
+
 @pytest.mark.parametrize("control_mode, state", [("position", 1), ("joint_impedance", 3)])
 def test_activation_configures_control_mode_before_startup(monkeypatch, control_mode, state):
     from unittest.mock import call

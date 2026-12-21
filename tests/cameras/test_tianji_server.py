@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tianji matching, protocol and optional live GStreamer loopback tests."""
+"""Tianji matching, protocol, receiver and optional live GStreamer loopback tests."""
 
 import csv
 import json
@@ -23,6 +23,7 @@ from lerobot.cameras.zmq.protocol import (  # noqa: E402
     pack_frame_set,
     unpack_frame_set,
 )
+from lerobot.cameras.zmq.tianji_receiver import TianjiCameraReceiver, TianjiCameraSetConfig  # noqa: E402
 
 JPEG = cv2.imencode(".jpg", np.zeros((16, 32, 3), dtype=np.uint8))[1].tobytes()
 
@@ -104,6 +105,27 @@ def test_wire_roundtrip_and_invalid_messages():
         pack_frame_set(batch._replace(frames=frames[:2]))
     with pytest.raises(ValueError):
         pack_frame_set(batch._replace(frames=(*frames[:2], frames[2]._replace(csi_id=0))))
+
+
+def test_receiver_rotates_all_camera_views_to_upright_rgb():
+    frames = []
+    expected = {}
+    for index, stream in enumerate(streams()):
+        bgr = np.zeros((16, 32, 3), dtype=np.uint8)
+        bgr[:8, :16] = (30 + index * 40, 100, 200)
+        ok, encoded = cv2.imencode(".jpg", bgr)
+        assert ok
+        frames.append(CameraFrame(stream.role, stream.csi, 17, 123, 32, 16, encoded.tobytes()))
+        decoded_bgr = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+        expected[stream.role] = decoded_bgr[::-1, ::-1, ::-1]
+
+    receiver = TianjiCameraReceiver(TianjiCameraSetConfig(width=32, height=16))
+    batch = FrameSet(b"a" * 16, 7, 1_700_000_000_000_000_000, 456, tuple(frames))
+    images = receiver._decode(batch)
+
+    assert images.keys() == expected.keys()
+    for role in CAMERA_ROLES:
+        np.testing.assert_array_equal(images[role], expected[role])
 
 
 def test_jetson_pipeline_defaults_and_software_option():

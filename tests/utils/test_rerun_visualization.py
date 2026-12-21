@@ -129,6 +129,23 @@ def _views_by_kind(blueprint, kind):
     return [v for v in blueprint.root.views if v.kind == kind]
 
 
+def test_init_rerun_requires_display_for_local_viewer(mock_rerun, monkeypatch):
+    rv, _, _ = mock_rerun
+    monkeypatch.setattr(sys, "platform", "linux")
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
+        monkeypatch.delenv(key, raising=False)
+
+    with pytest.raises(RuntimeError, match="--display_data=false"):
+        rv.init_rerun()
+
+    remote_urls = []
+    monkeypatch.setattr(
+        sys.modules["rerun"], "connect_grpc", lambda *, url: remote_urls.append(url), raising=False
+    )
+    rv.init_rerun(ip="127.0.0.1", port=9876)
+    assert remote_urls == ["rerun+http://127.0.0.1:9876/proxy"]
+
+
 def test_log_rerun_data_envtransition_scalars_and_image(mock_rerun):
     rv, calls, blueprints = mock_rerun
 

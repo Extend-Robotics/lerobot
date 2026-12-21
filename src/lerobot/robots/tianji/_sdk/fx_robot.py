@@ -1,10 +1,11 @@
 # Adapted from wuji-hand-teleop at 647801345a6a27dec5cbf56280ce63bb8b2f6a32.
 # Copyright (c) 2025 Wuji Technology Co., Ltd. See LICENSE.
 
-"""Read-only subset of the vendor Python wrapper for the Marvin SDK."""
+"""Subset of the vendor Python wrapper for the Marvin SDK."""
 
 import ctypes
 from pathlib import Path
+from time import monotonic, sleep
 
 from .structure_data import DCSS
 
@@ -148,8 +149,21 @@ class Marvin_Robot:  # noqa: N801 - Preserve the vendor wrapper name.
         # Send only the SDK header, with zero instructions and no command data.
         return self.robot.OnClearSet() and self.robot.OnSetSend()
 
+    def _clear_command_buffer(self) -> None:
+        # After an overrun, consecutive ticks can reach the SDK before its 1 ms
+        # worker drains the previous packet. Only retry before staging anything.
+        if self.robot.OnClearSet():
+            return
+        deadline = monotonic() + 0.003
+        while True:
+            sleep(0.0005)
+            if monotonic() >= deadline:
+                raise TimeoutError("Marvin SDK could not clear the command buffer within 3 ms")
+            if self.robot.OnClearSet():
+                return
+
     def clear_faults(self, arms: tuple[str, ...]) -> None:
-        self._check(self.robot.OnClearSet(), "clear the command buffer")
+        self._clear_command_buffer()
         for arm in arms:
             getattr(self.robot, f"OnClearErr_{arm}")()
         self._check(self.robot.OnSetSend(), "queue fault clear")
@@ -157,7 +171,7 @@ class Marvin_Robot:  # noqa: N801 - Preserve the vendor wrapper name.
     def send_joint_positions(
         self, left: list[float], right: list[float], *, speed_ratio: int | None = None
     ) -> None:
-        self._check(self.robot.OnClearSet(), "clear the command buffer")
+        self._clear_command_buffer()
         for arm, joints in (("A", left), ("B", right)):
             if speed_ratio is not None:
                 set_limits = getattr(self.robot, f"OnSetJointLmt_{arm}")
@@ -167,7 +181,7 @@ class Marvin_Robot:  # noqa: N801 - Preserve the vendor wrapper name.
         self._check(self.robot.OnSetSend(), "queue joint positions")
 
     def set_arm_state(self, state: int) -> None:
-        self._check(self.robot.OnClearSet(), "clear the command buffer")
+        self._clear_command_buffer()
         self._check(self.robot.OnSetTargetState_A(state), f"set arm A state to {state}")
         self._check(self.robot.OnSetTargetState_B(state), f"set arm B state to {state}")
         self._check(self.robot.OnSetSend(), "queue arm state change")
@@ -175,13 +189,13 @@ class Marvin_Robot:  # noqa: N801 - Preserve the vendor wrapper name.
     def set_joint_impedance_gains(self, stiffness: tuple[float, ...], damping: tuple[float, ...]) -> None:
         k = (ctypes.c_double * 7)(*stiffness)
         d = (ctypes.c_double * 7)(*damping)
-        self._check(self.robot.OnClearSet(), "clear the command buffer")
+        self._clear_command_buffer()
         self._check(self.robot.OnSetJointKD_A(k, d), "stage arm A joint impedance gains")
         self._check(self.robot.OnSetJointKD_B(k, d), "stage arm B joint impedance gains")
         self._check(self.robot.OnSetSend(), "queue joint impedance gains")
 
     def select_joint_impedance(self) -> None:
-        self._check(self.robot.OnClearSet(), "clear the command buffer")
+        self._clear_command_buffer()
         self._check(self.robot.OnSetImpType_A(1), "select arm A joint impedance")
         self._check(self.robot.OnSetImpType_B(1), "select arm B joint impedance")
         self._check(self.robot.OnSetSend(), "queue joint impedance type")

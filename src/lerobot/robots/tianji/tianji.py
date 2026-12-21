@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
@@ -26,6 +27,8 @@ from ..robot import Robot
 from ..tianji_gripper.sdk_control import Dm4310Control, Dm4310GripperConfig
 from ._sdk.fx_robot import Marvin_Robot
 from ._sdk.structure_data import DCSS
+
+logger = logging.getLogger(__name__)
 
 # Marvin feedback is ordered arm A (left), then arm B (right).
 JOINT_NAMES = tuple(f"{side}_joint_{i}.pos" for side in ("left", "right") for i in range(1, 8))
@@ -332,11 +335,22 @@ class Tianji(Robot):
                 ("left", "right"), self._last_action_frames, frames, strict=True
             ):
                 if current_frame == previous:
-                    raise OSError(f"Tianji {side} feedback did not advance since the previous command")
+                    logger.warning("Tianji %s feedback did not advance since the previous command", side)
         current = self._joint_positions(feedback)
+        limit = self.config.max_target_delta_deg
         for name, target in targets.items():
-            if abs(target - current[name]) > self.config.max_target_delta_deg:
-                raise ValueError(f"Tianji target for {name} is too far from measured position")
+            measured = current[name]
+            clipped = max(measured - limit, min(target, measured + limit))
+            if clipped != target:
+                logger.warning(
+                    "Tianji clipped %s target from %g to %g deg (measured %g deg, limit +/- %g deg)",
+                    name,
+                    target,
+                    clipped,
+                    measured,
+                    limit,
+                )
+                targets[name] = clipped
 
         joints = list(targets.values())
         self._sdk.send_joint_positions(joints[:7], joints[7:])

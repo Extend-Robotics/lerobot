@@ -15,7 +15,8 @@
 
 Frame conditioning uses the current camera canvas and state. History conditioning uses independently
 encoded snapshots and a sequence of states, optionally concatenated with past actions. Both condition a
-DiT on the task caption and jointly denoise future video and action tokens. Video is never decoded here.
+DiT on the task caption and jointly denoise future video and action tokens.
+Only explicit video prediction decodes the latents.
 
 Training (``forward``) encodes the observed and target video, packs action targets, samples noise levels,
 and computes the configured flow-matching loss. The conditioning layout, action representation and loss
@@ -510,8 +511,8 @@ class Flux3Policy(PreTrainedPolicy):
 
     # ------------------------------------------------------------------ inference
     @torch.no_grad()
-    def _sample(self, cond: dict[str, Tensor], caption: str, seed: int) -> Tensor:
-        """Joint video + action denoising from pure noise -> ``(chunk, D)`` in model units / action_scale."""
+    def _sample(self, cond: dict[str, Tensor], caption: str, seed: int) -> tuple[Tensor, Tensor]:
+        """Jointly denoise and return scaled-back actions and packed future video tokens."""
         cfg, m, mdt = self.config, self.modality, self.dtype_
         ak, ck = f"x_{m}", f"x_{m}_cond"
         device = cond["x_video_cond"].device
@@ -575,13 +576,10 @@ class Flux3Policy(PreTrainedPolicy):
             )
         else:
             out = sampling.euler(flow, predict, n_steps=cfg.num_inference_steps, alpha=cfg.sampler_shift)
-        return out[ak][0].float() / cfg.action_scale
+        return out[ak][0].float() / cfg.action_scale, out["x_video"]
 
-    @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any], **kwargs: Any) -> Tensor:
-        """Observation batch -> ``(B, chunk_size, action_dim)`` in the (normalized) action space of the dataset."""
-        if kwargs:
-            raise NotImplementedError("flux3 does not implement RTC inference arguments yet")
+    def _predict_chunks(self, batch: dict[str, Any]) -> Iterator[tuple[Tensor, Tensor]]:
+        """Yield one joint sample at a time so action inference never needs to retain video batches."""
         self.eval()
         cfg = self.config
         cams = self._cameras(batch)
@@ -591,7 +589,6 @@ class Flux3Policy(PreTrainedPolicy):
             raise ValueError("History prediction needs exactly n_obs_steps image/state observations")
         states, past = self._conditioning_inputs(batch)
         captions = self._captions(batch, states.shape[0])
-        chunks = []
         for i, caption in enumerate(captions):
             canvas = packing.materialize_video(
                 cams[i], None, states.device, layout=cfg.camera_layout, canvas_hw=cfg.canvas_hw
@@ -604,8 +601,32 @@ class Flux3Policy(PreTrainedPolicy):
                 targets=False,
             )
             cond.update(action)
-            chunks.append(self._sample(cond, caption, cfg.inference_seed))
+            yield self._sample(cond, caption, cfg.inference_seed)
+
+    @torch.no_grad()
+    def predict_action_chunk(self, batch: dict[str, Any], **kwargs: Any) -> Tensor:
+        """Observation batch -> ``(B, chunk_size, action_dim)`` in the (normalized) action space of the dataset."""
+        if kwargs:
+            raise NotImplementedError("flux3 does not implement RTC inference arguments yet")
+        chunks = [actions for actions, _ in self._predict_chunks(batch)]
         return self._flip(torch.stack(chunks)).float()
+
+    @torch.no_grad()
+    def predict_video_chunk(self, batch: dict[str, Any]) -> Tensor:
+        """Decode history-conditioned forecasts as (B, 3, T, H, W) in [-1, 1].
+
+        History checkpoints encode the future independently, starting one tick after the
+        last observation. The VAE returns 4k+1 frames, which can be fewer than chunk_size.
+        """
+        if self.config.conditioning != "history":
+            raise NotImplementedError("Independent future video decoding requires history conditioning")
+        videos = []
+        for _, tokens in self._predict_chunks(batch):
+            # Invert prc_vid's (time, height, width) token order.
+            latents = tokens.transpose(1, 2).reshape(1, packing.LATENT_CHANNELS, -1, *self.config.latent_hw)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=latents.is_cuda):
+                videos.append(self.frozen.video_vae.decode(latents.to(torch.bfloat16)))
+        return torch.cat(videos)
 
     @torch.no_grad()
     def select_action(self, batch: dict[str, Any], **kwargs: Any) -> Tensor:

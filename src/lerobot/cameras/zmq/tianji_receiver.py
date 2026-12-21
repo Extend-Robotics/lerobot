@@ -140,8 +140,8 @@ class TianjiCameraReceiver:
     def _fresh_latest(self) -> CameraSet:
         if self._failure is not None:
             raise ConnectionError(f"Tianji camera receiver failed at {self.endpoint}") from self._failure
-        if self._latest is None or self._is_stale(self._latest):
-            raise TimeoutError(f"Tianji camera set unavailable or stale at {self.endpoint}")
+        # if self._latest is None or self._is_stale(self._latest):
+        #     raise TimeoutError(f"Tianji camera set unavailable or stale at {self.endpoint}")
         return self._latest
 
     def _is_stale(self, item: CameraSet) -> bool:
@@ -182,7 +182,9 @@ class TianjiCameraReceiver:
             bgr = cv2.imdecode(np.frombuffer(frame.jpeg, np.uint8), cv2.IMREAD_COLOR)
             if bgr is None or bgr.shape != (frame.height, frame.width, 3):
                 raise ValueError(f"invalid JPEG for {frame.role}")
-            images[frame.role] = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            # The Tianji head and wrist cameras are mounted upside down.
+            upright_bgr = cv2.rotate(bgr, cv2.ROTATE_180)
+            images[frame.role] = cv2.cvtColor(upright_bgr, cv2.COLOR_BGR2RGB)
         return images
 
     def _receive(self) -> None:

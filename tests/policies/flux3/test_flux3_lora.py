@@ -266,6 +266,26 @@ def test_offline_inference_history_required():
     assert policy.predict_action_chunk(pre(batch)).shape == (1, 32, 6)
 
 
+def test_predict_video_decodes_only_future_tokens(monkeypatch):
+    cfg = rich_task_config(chunk_size=42, num_inference_steps=1)
+    policy = Flux3Policy(cfg)
+    pre, _ = make_flux3_pre_post_processors(cfg)
+    batch = training_batch(cfg, b=2)
+    batch["observation.images.top"] = batch["observation.images.top"][:, :8]
+    batch["observation.command_history"] = batch.pop(ACTION)[:, :8]
+    observations = pre(batch)
+
+    def decode(latents: torch.Tensor) -> torch.Tensor:
+        assert latents.shape == (1, 96, 11, 2, 3)
+        assert torch.isfinite(latents).all()
+        return latents.new_zeros(1, 3, 41, 64, 96)
+
+    # Action-only callers work with an encoder-only VAE.
+    assert policy.predict_action_chunk(observations).shape == (2, 42, 6)
+    monkeypatch.setattr(policy.frozen.video_vae, "decode", decode, raising=False)
+    assert policy.predict_video_chunk(observations).shape == (2, 3, 41, 64, 96)
+
+
 def test_separate_timesteps_and_conditioning_noise():
     video = {
         "x_video": torch.ones(2, 3, 96),
