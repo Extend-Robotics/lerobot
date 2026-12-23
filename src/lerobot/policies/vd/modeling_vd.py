@@ -2,7 +2,7 @@
 
 Tensor axes used below:
     B = batch, T = chunk length, K = executed steps, A = action dimensions.
-    H, W = processed image height and width, P = number of patches.
+    M = cameras, H, W = processed image height and width, P = patches per camera.
     N = 1 class token + register tokens + P patches (201 tokens for ViT-L/16).
     V = vision width = heads * D, D = channels per vision attention head.
     E, F = expert heads and channels per head, with E * F = action expert width.
@@ -40,7 +40,7 @@ if TYPE_CHECKING or _transformers_available:
 
 
 class VDPolicy(PreTrainedPolicy):
-    """LeRobot interface for single-camera flow matching and chunked execution."""
+    """LeRobot interface for flow matching and chunked execution."""
 
     config_class = VDConfig
     name = "vd"
@@ -57,7 +57,7 @@ class VDPolicy(PreTrainedPolicy):
         super().__init__(config)
         config.validate_features()
         self.config = config
-        self.image_key = config.resolved_image_key
+        self.image_keys = config.resolved_image_keys
         self.model = VDModel(config, checkpoint=_checkpoint or config.pretrained_path, hub_kwargs=_hub_kwargs)
         self.reset()
 
@@ -96,16 +96,21 @@ class VDPolicy(PreTrainedPolicy):
             self._action_queue.extend(time_first)  # K entries of [B, A]
         return self._action_queue.popleft()  # [B, A]
 
+    def _images(self, batch: dict[str, Tensor]) -> Tensor:
+        """Stack resized frames in the same camera order for training and inference."""
+        frames = [batch[key] for key in self.image_keys]  # M frames of [B, 3, H, W]
+        return torch.stack(frames, dim=1)  # [B, M, 3, H, W]
+
     @torch.no_grad()
     def predict_action_chunk(self, batch: dict[str, Tensor], noise: Tensor | None = None) -> Tensor:
-        """Predict the full action chunk from the preprocessed camera frame."""
+        """Predict the full action chunk from the preprocessed camera frames."""
         self.eval()
-        images = batch[self.image_key]  # [B, 3, H, W]
+        images = self._images(batch)  # [B, M, 3, H, W]
         return self.model.sample_actions(images, noise=noise)  # [B, T, A]
 
     def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, None]:
         """Average the flow-matching loss over actions inside the episode."""
-        images = batch[self.image_key]  # [B, 3, H, W]
+        images = self._images(batch)  # [B, M, 3, H, W]
         actions = batch[ACTION]  # [B, T, A]
         action_is_pad = batch.get("action_is_pad")  # [B, T] or None
         if action_is_pad is not None:
@@ -155,17 +160,47 @@ class VDModel(nn.Module):
         )
         self.cache_k_proj = nn.Linear(vision.hidden_size, config.hidden_size, bias=False)
         self.cache_v_proj = nn.Linear(vision.hidden_size, config.hidden_size, bias=False)
+        # Each view uses the same spatial positions. Tag its projected tokens with a camera identity.
+        self.num_cameras = len(config.resolved_image_keys)
+        self.camera_embeddings = None
+        if self.num_cameras > 1:
+            embeddings = torch.empty(1, self.num_cameras, 1, config.hidden_size)  # [1, M, 1, E * F]
+            nn.init.normal_(embeddings, std=0.02)  # [1, M, 1, E * F]
+            self.camera_embeddings = nn.Parameter(embeddings)  # [1, M, 1, E * F]
+
+    def _merge_camera_tokens(self, tokens: Tensor, identity: Tensor) -> Tensor:
+        """Concatenate projected tokens within each sample, preserving camera order."""
+        views = rearrange(
+            tokens, "(batch camera) token width -> batch camera token width", camera=self.num_cameras
+        )  # [B * M, N, E * F] -> [B, M, N, E * F]
+        tagged = views + identity  # [B, M, N, E * F], broadcast over batch and tokens
+        return rearrange(
+            tagged, "batch camera token width -> batch (camera token) width"
+        )  # [B, M * N, E * F]
 
     def encode(self, pixels: Tensor) -> "ActionExpertContext":
-        """Encode preprocessed pixels [B, 3, H, W] once for all flow steps."""
-        cache = self._get_vision_cache(pixels)  # per layer, two [B, N, E * F] tensors
+        """Encode all views independently in one DINOv3 batch, once for all flow steps."""
+        if pixels.ndim == 4:
+            pixels = rearrange(pixels, "batch rgb h w -> batch 1 rgb h w")  # [B, 3, H, W] -> [B, 1, 3, H, W]
+        if pixels.shape[1] != self.num_cameras:
+            raise ValueError(f"Expected {self.num_cameras} cameras, got {pixels.shape[1]}.")
+        frames = rearrange(
+            pixels, "batch camera channel height width -> (batch camera) channel height width"
+        )  # [B, M, 3, H, W] -> [B * M, 3, H, W]
+        cache = self._get_vision_cache(frames)  # per layer, two [B * M, N, E * F] tensors
+        if self.camera_embeddings is not None:
+            identity = self.camera_embeddings.to(cache[0][0].dtype)  # [1, M, 1, E * F]
+            for index, (key, value) in enumerate(cache):
+                merged_key = self._merge_camera_tokens(key, identity)  # [B, M * N, E * F]
+                merged_value = self._merge_camera_tokens(value, identity)  # [B, M * N, E * F]
+                cache[index] = (merged_key, merged_value)  # two [B, M * N, E * F] tensors
         return self.action_expert.prepare_context(
             encoder_kv_states=cache,
             batch_size=pixels.shape[0],
             seq_len=self.config.chunk_size,
             device=pixels.device,
             dtype=pixels.dtype,
-        )  # per layer, projected keys and values [B, N, E, F]
+        )  # per layer, projected keys and values [B, M * N, E, F]
 
     def velocity(self, x: Tensor, t: Tensor, cond: "ActionExpertContext") -> Tensor:
         """Predict velocity for noisy actions [B, T, A] at flow times [B]."""
@@ -181,7 +216,7 @@ class VDModel(nn.Module):
         weighted_actions = t * actions  # [B, T, A]
         x_t = weighted_noise + weighted_actions  # [B, T, A]
 
-        context = self.encode(images)  # per layer, keys and values [B, N, E, F]
+        context = self.encode(images)  # per layer, keys and values [B, M * N, E, F]
         predicted_velocity = self.velocity(x_t, time, context)  # [B, T, A]
         target_velocity = actions - noise  # [B, T, A]
         error = predicted_velocity - target_velocity  # [B, T, A]
@@ -197,7 +232,7 @@ class VDModel(nn.Module):
         elif noise.shape != shape:
             raise ValueError(f"Expected noise of shape {shape}, got {tuple(noise.shape)}.")
 
-        context = self.encode(images)  # per layer, keys and values [B, N, E, F]
+        context = self.encode(images)  # per layer, keys and values [B, M * N, E, F]
         x_t = noise  # [B, T, A]
         num_steps = self.config.num_inference_steps
         # The shared OpenPI integrator runs in the opposite time direction.

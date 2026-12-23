@@ -9,7 +9,8 @@ from lerobot.optim import AdamWConfig, CosineDecayWithWarmupSchedulerConfig
 class VDConfig(PreTrainedConfig):
     """A DINOv3 encoder with one MolmoAct2 action block per vision layer."""
 
-    # Select one camera when the dataset provides multiple views.
+    # Use all visual features by default. Keep image_key for single-camera checkpoints.
+    image_keys: list[str] | None = None
     image_key: str | None = None
     n_obs_steps: int = 1
     chunk_size: int = 16
@@ -50,14 +51,13 @@ class VDConfig(PreTrainedConfig):
             raise ValueError("The action expert requires a positive, even hidden_size per attention head.")
 
     @property
-    def resolved_image_key(self) -> str:
-        """Resolve the camera after the factory has populated input_features."""
+    def resolved_image_keys(self) -> list[str]:
+        """Resolve the camera order after the factory has populated input_features."""
         if self.image_key is not None:
-            return self.image_key
-        images = self.image_features
-        if len(images) != 1:
-            raise ValueError("Provide one RGB image feature or select a camera with image_key.")
-        return next(iter(images))
+            if self.image_keys is not None:
+                raise ValueError("Specify only one of image_key and image_keys.")
+            return [self.image_key]
+        return self.image_keys if self.image_keys is not None else list(self.image_features)
 
     @property
     def action_dim(self) -> int:
@@ -67,10 +67,14 @@ class VDConfig(PreTrainedConfig):
         return action.shape[0]
 
     def validate_features(self) -> None:
-        key = self.resolved_image_key
-        image = self.image_features.get(key)
-        if image is None or len(image.shape) != 3 or image.shape[0] != 3:
-            raise ValueError(f"Expected an RGB image feature with shape (3, H, W) at {key!r}.")
+        keys = self.resolved_image_keys
+        if not keys or len(set(keys)) != len(keys):
+            raise ValueError("VDPolicy requires a nonempty list of distinct RGB image_keys.")
+        images = self.image_features
+        for key in keys:
+            image = images.get(key)
+            if image is None or len(image.shape) != 3 or image.shape[0] != 3:
+                raise ValueError(f"Expected an RGB image feature with shape (3, H, W) at {key!r}.")
         if self.action_dim < 1:
             raise ValueError("VDPolicy requires a nonempty vector action feature.")
 

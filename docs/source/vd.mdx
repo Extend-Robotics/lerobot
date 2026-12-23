@@ -1,8 +1,10 @@
 # VDPolicy
 
-VDPolicy learns continuous action chunks from a single RGB camera using flow matching.
-It fine-tunes a pretrained DINOv3 ViT alongside a MolmoAct2 action expert. Each action
-block attends to the keys and values from the corresponding vision layer.
+VDPolicy learns continuous action chunks from one or more RGB cameras using flow matching.
+It fine-tunes one shared DINOv3 ViT alongside a MolmoAct2 action expert. DINOv3 encodes
+each view independently in the same batch. With multiple cameras, VD adds a learned
+camera embedding to each view's projected keys and values, then concatenates the tokens
+for the corresponding action block. All flow steps reuse this visual context.
 
 ## Configure the encoder and action expert
 
@@ -34,11 +36,25 @@ uv run --locked --extra training --extra vd lerobot-train \
   --output_dir=outputs/train/vd
 ```
 
-For a dataset with multiple cameras, select one with `--policy.image_key=observation.images.front`.
-The policy uses the current RGB frame and ignores robot state. The VDPolicy preprocessor
-uses the encoder's image settings to resize the frame and normalize its RGB channels.
+## Select cameras
+
+VD uses all visual features in dataset order by default. To select a subset or set the
+camera order explicitly, add this flag to the training command.
+
+```bash
+--policy.image_keys='["observation.images.realsense","observation.images.front"]'
+```
+
+For a single camera, `--policy.image_key=observation.images.front` still works. Use only
+one of `image_key` and `image_keys`. At inference, supply every selected camera under the
+same key it had during training. The policy uses the saved order regardless of batch key order.
+
+VD uses the current frame from each camera and ignores robot state. The preprocessor
+resizes and normalizes each view separately, so source resolutions can differ.
 The default ViT-L/16 uses 224 × 224 pixels and ImageNet normalization. LeRobot scales each
 action dimension to and from `[-1, 1]` using the dataset minimum and maximum.
+
+## Run inference
 
 By default, `predict_action_chunk` integrates Gaussian noise for 10 Euler steps
 (`num_inference_steps`) to produce 16 actions (`chunk_size`). `select_action` executes the

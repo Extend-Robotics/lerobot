@@ -75,10 +75,16 @@ def make_vd_pre_post_processors(
     """Prepare DINOv3 pixels and scale actions to and from network units."""
     require_package("transformers", extra="vd")
     processor = DINOv3ViTImageProcessor.from_pretrained(config.encoder_name_or_path)
-    dino = VDDINOv3ImageProcessorStep(config.resolved_image_key, processor.to_dict())
+    cameras = [VDDINOv3ImageProcessorStep(key, processor.to_dict()) for key in config.resolved_image_keys]
     steps = make_default_policy_processor_steps(config, dataset_stats, normalizer_device=config.device)
     return make_policy_processor_pipelines(
-        input_steps=[steps.rename_observations, steps.add_batch_dim, steps.to_device, steps.normalize, dino],
+        input_steps=[
+            steps.rename_observations,
+            steps.add_batch_dim,
+            steps.to_device,
+            steps.normalize,
+            *cameras,
+        ],
         output_steps=[steps.unnormalize, steps.to_cpu],
     )
 
@@ -111,5 +117,7 @@ def make_vd_pre_post_processors_from_pretrained(
         processor = DINOv3ViTImageProcessor.from_pretrained(
             pretrained_path, subfolder="encoder", revision=revision
         )
-        pre.steps.append(VDDINOv3ImageProcessorStep(config.resolved_image_key, processor.to_dict()))
+        pre.steps.extend(
+            VDDINOv3ImageProcessorStep(key, processor.to_dict()) for key in config.resolved_image_keys
+        )
     return pre, post

@@ -1,4 +1,4 @@
-"""VDPolicy, a single-camera flow-matching policy."""
+"""VDPolicy, a flow-matching policy with a shared DINOv3 vision encoder."""
 
 from .configuration_vd import VDConfig
 from .modeling_vd import VDPolicy

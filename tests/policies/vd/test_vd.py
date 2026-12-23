@@ -35,15 +35,30 @@ def test_config_and_camera_selection():
         config.validate_features()
     camera = PolicyFeature(FeatureType.VISUAL, (3, 64, 64))
     config.input_features = {"observation.images.a": camera, "observation.images.b": camera}
-    with pytest.raises(ValueError, match="image_key"):
-        config.validate_features()
+    assert config.resolved_image_keys == ["observation.images.a", "observation.images.b"]
     config.image_key = "observation.images.b"
     with pytest.raises(ValueError, match="action"):
         config.validate_features()
     config.output_features = {ACTION: PolicyFeature(FeatureType.ACTION, (3,))}
     config.validate_features()
-    assert config.resolved_image_key == "observation.images.b"
+    assert config.resolved_image_keys == ["observation.images.b"]
     assert config.action_dim == 3
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"image_keys": []},
+        {"image_keys": [OBS_IMAGE, OBS_IMAGE]},
+        {"image_keys": [OBS_IMAGE, "observation.images.missing"]},
+        {"image_keys": [OBS_IMAGE, OBS_STATE]},
+        {"image_keys": [OBS_IMAGE], "image_key": OBS_IMAGE},
+    ],
+)
+def test_invalid_cameras(tiny_config, metadata, options):
+    config = replace(tiny_config, **options)
+    with pytest.raises(ValueError, match="image"):
+        make_policy(config, ds_meta=metadata)
 
 
 @pytest.mark.parametrize(
@@ -182,6 +197,83 @@ def test_processors(policy):
     torch.testing.assert_close(restored, expected_actions)
 
 
+def test_multi_camera_cache(tiny_config, metadata):
+    # B = 2 samples, M = 3 cameras, N = 9 tokens per view, D = 32 projected channels.
+    keys = ["observation.images.head", "observation.images.left", "observation.images.right"]
+    image = metadata.features.pop(OBS_IMAGE)
+    metadata.features.update(dict.fromkeys(keys, image))
+    policy = make_policy(tiny_config, ds_meta=metadata)
+    policy.eval()
+    pre, _ = make_pre_post_processors(policy.config)
+    frames = {key: torch.rand(2, 3, 32, 48) for key in reversed(keys)}  # M images [B, 3, 32, 48]
+    batch = pre(frames)  # M images [B, 3, 32, 32]
+    model = policy.model
+    expert = model.action_expert
+    with (
+        patch.object(model, "_get_vision_cache", wraps=model._get_vision_cache) as encode,
+        patch.object(expert, "prepare_context", wraps=expert.prepare_context) as prepare,
+    ):
+        chunk = policy.predict_action_chunk(batch)  # [B, 4, 3]
+    assert chunk.shape == (2, 4, 3)
+    encode.assert_called_once()
+    assert encode.call_args.args[0].shape == (6, 3, 32, 32)  # [B * M, 3, 32, 32]
+    cache = prepare.call_args.kwargs["encoder_kv_states"]  # per layer, two [B, M * N, D] tensors
+    for camera, key in enumerate(keys):
+        reference = model._get_vision_cache(batch[key])  # [B, 3, 32, 32] -> per layer, two [B, N, D]
+        identity = model.camera_embeddings[:, camera]  # [1, M, 1, D] -> [1, 1, D]
+        for fused, single in zip(cache, reference, strict=True):
+            for tokens, original in zip(fused, single, strict=True):
+                views = rearrange(
+                    tokens, "batch (camera token) width -> batch camera token width", camera=3
+                )  # [B, M, N, D]
+                actual = views[:, camera]  # [B, M, N, D] -> [B, N, D]
+                expected = original + identity  # [B, N, D], broadcast over batch and tokens
+                torch.testing.assert_close(actual, expected)
+
+
+def _enable_image_conditioning(policy: VDPolicy) -> None:
+    """Open the zero-initialized action gates so the tests depend on the vision cache."""
+    expert = policy.model.action_expert
+    for block in expert.blocks:
+        torch.nn.init.normal_(block.modulation.linear.weight, std=0.02)  # [9 * 32, 32]
+    torch.nn.init.normal_(expert.final_layer.linear.weight, std=0.02)  # [3, 32]
+
+
+def test_multi_camera_training_and_reload(tiny_config, metadata, tmp_path: Path):
+    # B = 2 samples, M = 2 cameras of different resolutions, T = 4 steps, A = 3 actions.
+    wrist = "observation.images.wrist"
+    metadata.features[wrist] = {**metadata.features[OBS_IMAGE], "shape": (48, 64, 3)}
+    config = replace(tiny_config, image_keys=[wrist, OBS_IMAGE])
+    policy = make_policy(config, ds_meta=metadata)
+    _enable_image_conditioning(policy)
+    pre, post = make_pre_post_processors(config)
+    scene = torch.rand(2, 3, 32, 48)  # [B, 3, 32, 48]
+    closeup = torch.rand(2, 3, 48, 64)  # [B, 3, 48, 64]
+    actions = torch.randn(2, 4, 3)  # [B, T, A]
+    frames = {OBS_IMAGE: scene, wrist: closeup, ACTION: actions}
+    batch = pre(frames)  # M images [B, 3, 32, 32], actions [B, T, A]
+    assert batch[wrist].shape == batch[OBS_IMAGE].shape == (2, 3, 32, 32)
+    loss, _ = policy(batch)  # scalar
+    loss.backward()
+    gradients = policy.model.camera_embeddings.grad  # [1, M, 1, 32]
+    magnitude = gradients.abs()  # [1, M, 1, 32]
+    per_camera = reduce(magnitude, "1 camera 1 width -> camera", "sum")  # [M]
+    has_gradient = per_camera > 0  # [M]
+    assert reduce(has_gradient, "camera ->", "all")  # scalar
+
+    policy.save_pretrained(tmp_path)
+    pre.save_pretrained(tmp_path)
+    post.save_pretrained(tmp_path)
+    restored = VDPolicy.from_pretrained(tmp_path, local_files_only=True)
+    assert restored.image_keys == [wrist, OBS_IMAGE]
+    restored_pre, _ = make_pre_post_processors(restored.config, pretrained_path=tmp_path)
+    restored_batch = restored_pre(frames)  # M images [B, 3, 32, 32], actions [B, T, A]
+    noise = torch.randn_like(actions)  # [B, T, A]
+    expected = policy.predict_action_chunk(batch, noise=noise)  # [B, T, A]
+    actual = restored.predict_action_chunk(restored_batch, noise=noise)  # [B, T, A]
+    torch.testing.assert_close(actual, expected)  # [B, T, A]
+
+
 @pytest.mark.parametrize("padding", ["none", "partial", "all"])
 def test_flow_loss_and_backward(policy, preprocessor, padding):
     images = torch.rand(2, 3, 32, 48)  # [2, 3, 32, 48]
@@ -252,11 +344,7 @@ def test_euler_sampling_and_action_queue(policy, preprocessor):
 
 
 def test_image_conditioning_and_checkpoint_round_trip(policy, tmp_path: Path):
-    # Open the zero-initialized action gates so the test actually depends on the vision cache.
-    expert = policy.model.action_expert
-    for block in expert.blocks:
-        torch.nn.init.normal_(block.modulation.linear.weight, std=0.02)  # [9 * 32, 32]
-    torch.nn.init.normal_(expert.final_layer.linear.weight, std=0.02)  # [3, 32]
+    _enable_image_conditioning(policy)
     images = torch.randint(256, (2, 3, 32, 48), dtype=torch.uint8)  # [2, 3, 32, 48]
     shared_noise = torch.randn(4, 3)  # [4, 3]
     noise = repeat(shared_noise, "t a -> b t a", b=2)  # [2, 4, 3]
