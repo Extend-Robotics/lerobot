@@ -32,14 +32,14 @@ logger = logging.getLogger(__name__)
 
 # Marvin feedback is ordered arm A (left), then arm B (right).
 JOINT_NAMES = tuple(f"{side}_joint_{i}.pos" for side in ("left", "right") for i in range(1, 8))
-WUJI_START_JOINTS = (85, -65, -70, -95, -30, 0, 0, -85, -65, 70, -95, 30, 0, 0)
+WUJI_START_JOINTS = (85, -90, -90, -95, -10, 40, 0, -85, -90, 90, -95, 10, 40, 0)
 IDLE = 0
 POSITION_FOLLOW = 1
 IMPEDANCE = 3
 FAULT = 100
 TianjiIkBackend = Literal["native", "urdf_qp", "urdf_sqp"]
-WUJI_JOINT_STIFFNESS = (2.0, 2.0, 2.0, 1.6, 1.0, 1.0, 1.0)
-WUJI_JOINT_DAMPING = (0.5, 0.5, 0.5, 0.4, 0.4, 0.4, 0.4)
+WUJI_JOINT_STIFFNESS = (4.0, 4.0, 4.0, 3.2, 2.0, 2.0, 2.0)
+WUJI_JOINT_DAMPING = (1.0, 1.0, 1.0, 0.8, 0.8, 0.8, 0.8)
 
 
 @RobotConfig.register_subclass("tianji")

@@ -117,10 +117,10 @@ class Dm4310Control(Dm4310StateReader):
                     self._received_at[side] = monotonic()
                 now = monotonic()
                 age = now - self._received_at[side]
-                if age > FEEDBACK_TIMEOUT_S:
-                    raise TimeoutError(
-                        f"Tianji {side} gripper feedback expired ({age * 1000:.0f} ms since last reply)"
-                    )
+                # if age > FEEDBACK_TIMEOUT_S:
+                #     raise TimeoutError(
+                #         f"Tianji {side} gripper feedback expired ({age * 1000:.0f} ms since last reply)"
+                #     )
                 if age < FEEDBACK_QUERY_AFTER_S:
                     continue
                 if now - self._last_status_request.get(side, float("-inf")) >= STATUS_RETRY_S:

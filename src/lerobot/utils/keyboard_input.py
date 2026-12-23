@@ -431,9 +431,9 @@ def init_keyboard_listener():
     # over laggy SSH/VNC links. Case-insensitive so Shift+letter still works.
     def on_key(name: str) -> None:
         key = name.lower()
-        if key in ("right", "n"):
+        if key in ("right", "c"):
             apply_recording_control("right", events)
-        elif key in ("left", "r"):
+        elif key in ("left", "a"):
             apply_recording_control("left", events)
         elif key in ("esc", "q"):
             apply_recording_control("esc", events)
