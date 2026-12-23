@@ -1,0 +1,41 @@
+{
+  "dataset": {
+    "repo_id": "lerobot/pusht"
+  },
+  "env": {
+    "type": "pusht",
+    "task": "PushT-v0",
+    "obs_type": "pixels_agent_pos",
+    "observation_height": 96,
+    "observation_width": 96
+  },
+  "policy": {
+    "type": "vd",
+    "device": "cuda",
+    "scheduler_decay_steps": 40000,
+    "push_to_hub": false
+  },
+  "accelerator": {
+    "mixed_precision": "bf16",
+    "gradient_accumulation": {
+      "steps": 4
+    }
+  },
+  "job_name": "vd_pusht",
+  "output_dir": "outputs/train/vd_pusht",
+  "batch_size": 64,
+  "steps": 40000,
+  "log_freq": 100,
+  "save_freq": 10000,
+  "env_eval_freq": 10000,
+  "eval": {
+    "n_episodes": 64,
+    "batch_size": 32,
+    "use_async_envs": false
+  },
+  "wandb": {
+    "enable": true,
+    "project": "lerobot",
+    "disable_artifact": true
+  }
+}

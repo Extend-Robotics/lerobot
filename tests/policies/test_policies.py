@@ -27,6 +27,7 @@ from huggingface_hub.constants import SAFETENSORS_SINGLE_FILE
 from packaging import version
 from safetensors.torch import load_file
 
+from lerobot.configs import PreTrainedConfig
 from lerobot.configs.default import DatasetConfig
 from lerobot.configs.train import TrainPipelineConfig
 from lerobot.configs.types import FeatureType, PolicyFeature
@@ -51,14 +52,16 @@ from lerobot.utils.import_utils import is_package_available
 from lerobot.utils.random_utils import seeded_context
 from lerobot.utils.utils import cycle
 from tests.artifacts.policies.save_policy_to_safetensors import get_policy_stats
+from tests.fixtures.vd import save_tiny_dinov3
 from tests.utils import DEVICE, require_cpu, require_env, require_x86_64_kernel
 
 # Policies that require optional heavy dependencies to instantiate
 _POLICY_REQUIRED_PACKAGES: dict[str, tuple[str, ...]] = {
     "diffusion": ("diffusers",),
+    "vd": ("transformers",),
 }
 
-_ALL_POLICIES = ["act", "diffusion", "tdmpc", "vqbet"]
+_ALL_POLICIES = ["act", "diffusion", "tdmpc", "vd", "vqbet"]
 AVAILABLE_POLICIES = [
     p for p in _ALL_POLICIES if all(is_package_available(pkg) for pkg in _POLICY_REQUIRED_PACKAGES.get(p, ()))
 ]
@@ -271,11 +274,18 @@ def test_act_backbone_lr():
     assert len(optimizer.param_groups[1]["params"]) == 20
 
 
+@pytest.fixture
+def policy_cfg(policy_name: str, tmp_path: Path) -> PreTrainedConfig:
+    if policy_name == "vd":
+        source = save_tiny_dinov3(tmp_path / "encoder")
+        return make_policy_config(policy_name, encoder_name_or_path=source, hidden_size=32, num_heads=2)
+    return make_policy_config(policy_name)
+
+
 @pytest.mark.parametrize("policy_name", AVAILABLE_POLICIES)
-def test_policy_defaults(dummy_dataset_metadata, policy_name: str):
-    """Check that the policy can be instantiated with defaults."""
+def test_policy_defaults(dummy_dataset_metadata, policy_name: str, policy_cfg: PreTrainedConfig):
+    """Check policy construction using defaults where possible."""
     policy_cls = get_policy_class(policy_name)
-    policy_cfg = make_policy_config(policy_name)
     features = dataset_to_policy_features(dummy_dataset_metadata.features)
     policy_cfg.output_features = {key: ft for key, ft in features.items() if ft.type is FeatureType.ACTION}
     policy_cfg.input_features = {
@@ -285,9 +295,10 @@ def test_policy_defaults(dummy_dataset_metadata, policy_name: str):
 
 
 @pytest.mark.parametrize("policy_name", AVAILABLE_POLICIES)
-def test_save_and_load_pretrained(dummy_dataset_metadata, tmp_path, policy_name: str):
+def test_save_and_load_pretrained(
+    dummy_dataset_metadata, tmp_path, policy_name: str, policy_cfg: PreTrainedConfig
+):
     policy_cls = get_policy_class(policy_name)
-    policy_cfg = make_policy_config(policy_name)
     features = dataset_to_policy_features(dummy_dataset_metadata.features)
     policy_cfg.output_features = {key: ft for key, ft in features.items() if ft.type is FeatureType.ACTION}
     policy_cfg.input_features = {

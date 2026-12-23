@@ -226,6 +226,7 @@ wallx = [
 ]
 pi = ["lerobot[transformers-dep]", "lerobot[scipy-dep]", "lerobot[sentencepiece-dep]"]
 molmoact2 = ["lerobot[transformers-dep]", "lerobot[peft-dep]", "lerobot[scipy-dep]"]
+vd = ["lerobot[transformers-dep]"]
 smolvla = ["lerobot[transformers-dep]", "num2words>=0.5.14,<0.6.0", "lerobot[accelerate-dep]"]
 multi_task_dit = ["lerobot[transformers-dep]", "lerobot[diffusers-dep]"]
 groot = [
@@ -347,6 +348,7 @@ all = [
     "lerobot[pi]",
     "lerobot[fineart_vla]",
     "lerobot[molmoact2]",
+    "lerobot[vd]",
     "lerobot[smolvla]",
     "lerobot[fastwam]",
     "lerobot[flux3]",

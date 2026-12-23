@@ -1,0 +1,50 @@
+# VDPolicy
+
+VDPolicy learns continuous action chunks from a single RGB camera using flow matching.
+It fine-tunes a pretrained DINOv3 ViT alongside a MolmoAct2 action expert. Each action
+block attends to the keys and values from the corresponding vision layer.
+
+## Configure the encoder and action expert
+
+`encoder_name_or_path` defaults to [Meta's DINOv3 ViT-L/16](https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m).
+Request access on the model page and run `hf auth login` before the first download.
+You can also point this setting to a local Hugging Face DINOv3 ViT checkpoint with its image processor.
+
+The encoder determines the number of action blocks automatically. ViT-L/16 has 24 layers,
+so the expert has 24 blocks. Two settings control the action expert independently of DINOv3.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `hidden_size` | 192 | Width of each action block and its projected vision keys and values |
+| `num_heads` | 6 | Attention heads per action block |
+
+Each head must have an even number of channels. For example, `--policy.hidden_size=256 --policy.num_heads=4`
+gives 64 channels per head. Changing these settings leaves the pretrained encoder unchanged.
+
+## Train on a LeRobot dataset
+
+```bash
+uv run --locked --extra training --extra vd lerobot-train \
+  --dataset.repo_id=YOUR_USER/YOUR_DATASET \
+  --policy.type=vd \
+  --policy.device=cuda \
+  --policy.use_amp=true \
+  --batch_size=1 \
+  --policy.push_to_hub=false \
+  --output_dir=outputs/train/vd
+```
+
+For a dataset with multiple cameras, select one with `--policy.image_key=observation.images.front`.
+The policy uses the current RGB frame and ignores robot state. The VDPolicy preprocessor
+uses the encoder's image settings to resize the frame and normalize its RGB channels.
+The default ViT-L/16 uses 224 × 224 pixels and ImageNet normalization. LeRobot scales each
+action dimension to and from `[-1, 1]` using the dataset minimum and maximum.
+
+By default, `predict_action_chunk` integrates Gaussian noise for 10 Euler steps
+(`num_inference_steps`) to produce 16 actions (`chunk_size`). `select_action` executes the
+first 8 (`n_action_steps`) before sampling again. Call `reset()` between episodes.
+When calling the policy directly, pass the observation through the LeRobot preprocessor first.
+
+A training checkpoint contains the fine-tuned encoder weights and configuration. The saved
+policy preprocessor contains the DINOv3 image settings, so the checkpoint works offline.
+Earlier PushT checkpoints trained with a custom encoder from scratch are incompatible.
