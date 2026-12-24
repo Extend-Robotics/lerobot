@@ -16,7 +16,7 @@ from lerobot.policies import (
     make_policy_config,
     make_pre_post_processors,
 )
-from lerobot.policies.vd import VDPolicy
+from lerobot.policies.vd import VDModel, VDPolicy
 from lerobot.processor import make_default_pre_post_processors
 from lerobot.utils.constants import ACTION, OBS_IMAGE, OBS_STATE
 from tests.fixtures.vd import save_tiny_dinov3
@@ -111,6 +111,16 @@ def policy(tiny_config, metadata):
 def preprocessor(policy):
     pre, _ = make_pre_post_processors(policy.config)
     return pre
+
+
+def test_compile_is_opt_in(tiny_config, metadata):
+    with patch.object(VDModel, "compile", autospec=True) as compile_model:
+        make_policy(tiny_config, ds_meta=metadata)
+        compile_model.assert_not_called()
+
+        config = replace(tiny_config, compile_model=True, compile_mode="reduce-overhead")
+        policy = make_policy(config, ds_meta=metadata)
+        compile_model.assert_called_once_with(policy.model, mode="reduce-overhead")
 
 
 @pytest.mark.parametrize("legacy_processors", [False, True])

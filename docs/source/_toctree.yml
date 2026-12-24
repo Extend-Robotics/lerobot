@@ -87,6 +87,8 @@
     title: X-VLA
   - local: multi_task_dit
     title: Multitask DiT Policy
+  - local: vd
+    title: VDPolicy
   - local: walloss
     title: WALL-OSS
   title: "Policies"

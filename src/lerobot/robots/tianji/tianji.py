@@ -48,6 +48,7 @@ class TianjiConfig(RobotConfig):
     robot_ip: str
     control_mode: Literal["position", "joint_impedance"] = "position"
     clear_faults_on_connect: bool = False
+    enable_position_control_on_connect: bool = False
     move_to_start_on_connect: bool = False
     max_target_delta_deg: float = 180.0
     kinematics_library: Path | None = None
@@ -59,6 +60,8 @@ class TianjiConfig(RobotConfig):
     ik_wrist_posture_weight: float = 1.0
     ik_max_seed_delta_deg: float = 15.0
     enable_grippers_on_connect: bool = False
+    # Clip small policy overshoots to calibrated endpoints. Zero keeps strict validation.
+    gripper_clip_tolerance_rad: float = 0.0
     left_gripper: Dm4310GripperConfig | None = None
     right_gripper: Dm4310GripperConfig | None = None
     camera_set: TianjiCameraSetConfig | None = None
@@ -69,6 +72,8 @@ class TianjiConfig(RobotConfig):
             raise ValueError(f"Unsupported Tianji control mode: {self.control_mode}")
         if not isfinite(self.max_target_delta_deg) or self.max_target_delta_deg <= 0:
             raise ValueError("max_target_delta_deg must be positive and finite")
+        if not isfinite(self.gripper_clip_tolerance_rad) or self.gripper_clip_tolerance_rad < 0:
+            raise ValueError("gripper_clip_tolerance_rad must be nonnegative and finite")
         if self.ik_backend not in ("native", "urdf_qp", "urdf_sqp"):
             raise ValueError(f"Unsupported Tianji IK backend: {self.ik_backend}")
         if self.ik_backend != "native" and self.kinematics_urdf is None:
@@ -171,6 +176,8 @@ class Tianji(Robot):
                 self.clear_faults()
             if self.config.move_to_start_on_connect and not read_only:
                 self._move_to_start(self.enable_position_control())
+            elif self.config.enable_position_control_on_connect and not read_only:
+                self.enable_position_control()
         except BaseException:
             self.disconnect()
             raise
@@ -305,8 +312,12 @@ class Tianji(Robot):
             raise ValueError("Tianji requires targets for all 14 joints and all configured grippers")
         gripper_targets = {name: float(action[name]) for name in self._gripper_endpoints}
         for name, (opened, closed) in self._gripper_endpoints.items():
-            if not min(opened, closed) <= gripper_targets[name] <= max(opened, closed):
+            lower, upper = sorted((opened, closed))
+            target = gripper_targets[name]
+            tolerance = self.config.gripper_clip_tolerance_rad
+            if not lower - tolerance <= target <= upper + tolerance:
                 raise ValueError(f"Tianji target for {name} lies outside its calibrated endpoints")
+            gripper_targets[name] = max(lower, min(target, upper))
         grippers = self._gripper_control
         if grippers is not None:
             grippers.positions()

@@ -1,0 +1,43 @@
+{
+  "robot": {
+    "type": "tianji",
+    "control_mode": "joint_impedance",
+    "ik_backend": "urdf_sqp",
+    "ik_posture_weight": 0.02,
+    "ik_wrist_posture_weight": 0.1,
+    "clear_faults_on_connect": true,
+    "move_to_start_on_connect": false,
+    "robot_ip": "6.6.7.190",
+    "kinematics_urdf": "vendor/gento/Gento_Sky.urdf",
+    "kinematics_library": "vendor/wuji-hand-teleop/src/output_devices/tianji_output/tianji_output/_internal/lib/libKine.so",
+    "kinematics_model": "vendor/wuji-hand-teleop/src/output_devices/tianji_world_output/tianji_world_output/config/ccs_m6.MvKDCfg",
+    "enable_grippers_on_connect": true,
+    "left_gripper": {"motor_id": 1, "open_rad": 0.0, "closed_rad": 1.4},
+    "right_gripper": {"motor_id": 2, "open_rad": 0.0, "closed_rad": 1.4},
+    "camera_set": {"server_address": "6.6.7.100", "port": 5556, "ids": [0, 4, 5], "width": 640, "height": 496}
+  },
+  "teleop": {"type": "bi_pico4", "output_mode": "xr", "input_timeout_s": 0.5},
+  "control_fps": 30,
+  "dataset": {
+    "repo_id": "local/tianji_belt_color",
+    "root": "/home/oleg/extend_lerobot/lerobot/datasets/tianji_belt_color",
+    "single_task": "Teleoperate Tianji with both grippers",
+    "no_stamp": true,
+    "fps": 30,
+    "num_episodes": 100,
+    "episode_time_s": 120,
+    "video": true,
+    "streaming_encoding": true,
+    "encoder_queue_maxsize": 60,
+    "encoder_threads": 2,
+    "rgb_encoder": {
+      "vcodec": "h264_nvenc",
+      "preset": 15,
+      "crf": 20,
+      "g": 30
+    },
+    "push_to_hub": false
+  },
+  "display_data": false,
+  "play_sounds": false
+}

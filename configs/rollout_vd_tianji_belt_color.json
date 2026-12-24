@@ -1,0 +1,28 @@
+{
+  "strategy": {"type": "base"},
+  "inference": {"type": "sync"},
+  "policy": {
+    "path": "outputs/train/vd_tianji_belt_color/checkpoints/400000/pretrained_model"
+  },
+  "robot": {
+    "type": "tianji",
+    "robot_ip": "6.6.7.190",
+    "control_mode": "joint_impedance",
+    "clear_faults_on_connect": true,
+    "enable_position_control_on_connect": true,
+    "move_to_start_on_connect": true,
+    "max_target_delta_deg": 30.0,
+    "enable_grippers_on_connect": true,
+    "gripper_clip_tolerance_rad": 0.05,
+    "left_gripper": {"motor_id": 1, "open_rad": 0.0, "closed_rad": 1.4},
+    "right_gripper": {"motor_id": 2, "open_rad": 0.0, "closed_rad": 1.4},
+    "camera_set": {"server_address": "6.6.7.100", "port": 5556, "ids": [0, 4, 5], "width": 640, "height": 496}
+  },
+  "task": "Teleoperate Tianji with both grippers",
+  "fps": 30,
+  "device": "cuda",
+  "interactive": true,
+  "return_to_initial_position": false,
+  "display_data": false,
+  "play_sounds": false
+}

@@ -42,6 +42,23 @@ def test_connect_recovers_before_motion(monkeypatch, read_only, persistent):
     assert robot.enable_position_control.called == robot._move_to_start.called
 
 
+@pytest.mark.parametrize("read_only", [False, True])
+def test_connect_can_enable_control_in_place(monkeypatch, read_only):
+    robot = Tianji(TianjiConfig(robot_ip="127.0.0.1", enable_position_control_on_connect=True))
+    sdk = Mock()
+    monkeypatch.setattr(driver, "Marvin_Robot", lambda: sdk)
+    sdk.connect.return_value = sdk.release_robot.return_value = 1
+    sdk.subscribe.return_value = {"outputs": [{"frame_serial": 1}] * 2}
+    robot.enable_position_control = Mock()
+    robot._move_to_start = Mock()
+
+    robot.connect(read_only=read_only)
+    robot.disconnect()
+
+    assert robot.enable_position_control.call_count == (0 if read_only else 1)
+    robot._move_to_start.assert_not_called()
+
+
 def test_start_trajectory_follows_feedback(monkeypatch):
     robot = Tianji(TianjiConfig(robot_ip="127.0.0.1", max_target_delta_deg=2))
     positions = dict.fromkeys(driver.JOINT_NAMES, 0.0)

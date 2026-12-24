@@ -1,0 +1,41 @@
+{
+  "dataset": {
+    "repo_id": "local/tianji_belt_color",
+    "root": "/home/oleg/extend_lerobot/lerobot/datasets/tianji_belt_color",
+    "eval_split": 0.0
+  },
+  "policy": {
+    "type": "vd",
+    "chunk_size": 30,
+    "n_action_steps": 15,
+    "device": "cuda",
+    "compile_model": true,
+    "compile_mode": "default",
+    "image_keys": [
+      "observation.images.head_camera",
+      "observation.images.left_wrist_camera",
+      "observation.images.right_wrist_camera"
+    ],
+    "scheduler_warmup_steps": 1000,
+    "scheduler_decay_steps": 500000,
+    "push_to_hub": false
+  },
+  "accelerator": {
+    "mixed_precision": "bf16",
+    "gradient_accumulation": {
+      "steps": 16
+    }
+  },
+  "job_name": "vd_tianji_belt_color",
+  "output_dir": "outputs/train/vd_tianji_belt_color",
+  "batch_size": 16,
+  "num_workers": 4,
+  "steps": 500000,
+  "log_freq": 100,
+  "save_freq": 50000,
+  "eval_steps": 0,
+  "env_eval_freq": 0,
+  "wandb": {
+    "enable": true
+  }
+}

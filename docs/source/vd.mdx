@@ -36,6 +36,10 @@ uv run --locked --extra training --extra vd lerobot-train \
   --output_dir=outputs/train/vd
 ```
 
+To compile the training forward pass, set `--policy.compile_model=true`. The default
+mode is `--policy.compile_mode=default`. The first batch can take longer while PyTorch
+compiles the model. Action sampling stays in eager mode.
+
 ## Select cameras
 
 VD uses all visual features in dataset order by default. To select a subset or set the

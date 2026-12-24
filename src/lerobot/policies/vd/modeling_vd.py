@@ -59,6 +59,9 @@ class VDPolicy(PreTrainedPolicy):
         self.config = config
         self.image_keys = config.resolved_image_keys
         self.model = VDModel(config, checkpoint=_checkpoint or config.pretrained_path, hub_kwargs=_hub_kwargs)
+        if config.compile_model:
+            # Compile the training forward in place to preserve checkpoint keys and keep sampling eager.
+            self.model.compile(mode=config.compile_mode)
         self.reset()
 
     def _save_pretrained(self, save_directory: Path) -> None:

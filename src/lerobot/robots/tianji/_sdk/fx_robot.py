@@ -109,6 +109,8 @@ class Marvin_Robot:  # noqa: N801 - Preserve the vendor wrapper name.
         self.robot = ctypes.CDLL(str(library_path))
         self.robot.OnLinkTo.argtypes = [ctypes.c_ubyte] * 4
         self.robot.OnLinkTo.restype = ctypes.c_int
+        self.robot.OnLocalLogOff.argtypes = []
+        self.robot.OnLocalLogOff.restype = None
         self.robot.OnGetBuf.argtypes = [ctypes.POINTER(DCSS)]
         self.robot.OnGetBuf.restype = ctypes.c_bool
         self.robot.OnClearSet.argtypes = []
@@ -136,7 +138,11 @@ class Marvin_Robot:  # noqa: N801 - Preserve the vendor wrapper name.
         octets = robot_ip.split(".")
         if len(octets) != 4 or any(not octet.isdecimal() or int(octet) > 255 for octet in octets):
             raise ValueError(f"Expected a Tianji IPv4 address, got {robot_ip!r}")
-        return self.robot.OnLinkTo(*(int(octet) for octet in octets))
+        status = self.robot.OnLinkTo(*(int(octet) for octet in octets))
+        if status == 1:
+            # The SDK otherwise prints every gripper channel read to stdout.
+            self.robot.OnLocalLogOff()
+        return status
 
     def subscribe(self, dcss: DCSS) -> dict:
         self.read_feedback_buffer(dcss)

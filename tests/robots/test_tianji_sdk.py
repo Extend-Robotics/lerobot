@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the command buffer without loading the native SDK or connecting to a robot."""
 
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -13,6 +13,18 @@ def sdk() -> fx_robot.Marvin_Robot:
     wrapper = fx_robot.Marvin_Robot.__new__(fx_robot.Marvin_Robot)
     wrapper.robot = Mock()
     return wrapper
+
+
+@pytest.mark.parametrize("status", [0, 1])
+def test_connect_disables_local_logging_on_success(sdk, status: int) -> None:
+    sdk.robot.OnLinkTo.return_value = status
+
+    assert sdk.connect("192.0.2.1") == status
+
+    expected_calls = [call.OnLinkTo(192, 0, 2, 1)]
+    if status == 1:
+        expected_calls.append(call.OnLocalLogOff())
+    assert sdk.robot.mock_calls == expected_calls
 
 
 @pytest.mark.parametrize("permanently_busy", [False, True])

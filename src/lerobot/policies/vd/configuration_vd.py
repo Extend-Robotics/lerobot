@@ -32,6 +32,8 @@ class VDConfig(PreTrainedConfig):
     )
 
     # Training preset.
+    compile_model: bool = False
+    compile_mode: str = "default"
     optimizer_lr: float = 1e-4
     optimizer_weight_decay: float = 1e-4
     scheduler_warmup_steps: int = 500

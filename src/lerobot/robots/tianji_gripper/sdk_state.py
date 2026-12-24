@@ -119,10 +119,6 @@ def open_dm4310_reader(robot_ip: str, motor_ids: dict[Side, int]) -> Iterator[Dm
     if sdk.connect(robot_ip) != 1:
         raise ConnectionError(f"Marvin SDK could not connect to {robot_ip}")
     try:
-        local_log_off = sdk.robot.OnLocalLogOff
-        local_log_off.argtypes = []
-        local_log_off.restype = None
-        local_log_off()
         yield reader
     finally:
         sdk.release_robot()

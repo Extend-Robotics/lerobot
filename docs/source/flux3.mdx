@@ -1,9 +1,11 @@
 # FLUX 3 Action
 
 FLUX 3 Action predicts robot actions from camera observations, state and a task instruction. A frozen
-Video VAE and text encoder feed a diffusion transformer that predicts video latents and action chunks;
-only actions are returned at inference. LeRobot supports inference and PEFT: LoRA adapts the trunk
-while the robot's action and conditioning heads train in full.
+Video VAE and text encoder feed a diffusion transformer that predicts video latents and action chunks
+together. `predict_action_chunk` returns the actions. For history-conditioned checkpoints,
+`predict_video_chunk` decodes the predicted frames in the configured camera layout.
+LeRobot supports inference and PEFT. LoRA adapts the trunk while the robot's action and conditioning
+heads train in full.
 
 We ship `flux-3-action-base` as base action model along with finetunings for the SO-101 `flux-3-action-so101` and Franka Panda robots `flux-3-action-droid` (finetuned on the DROID dataset).
 The central example here is a task adaptation via a LoRA based on the `flux-3-action-so101` model.
@@ -199,6 +201,23 @@ you can select its `pretrained_model_ema` sibling when EMA is enabled. Keep each
 and processors; a freshly downloaded base is not a replacement for one used by an older adapter.
 
 ## Inference
+
+To compare predictions with recorded frames from a local dataset, run this example with a full
+history-conditioned checkpoint and its saved processors.
+
+```bash
+python examples/flux3/visualize_video_prediction.py \
+  --checkpoint ../checkpoints/060000_flux --dataset ../datasets/leyland_merged_500 \
+  --episode 0 --frame 60 --chunks 3 --fps 10 --output comparison.mp4
+```
+
+The top row shows the forecast and the bottom row shows the recording. Each chunk starts from
+recorded history. Frame 60 is the last observation for the first forecast, so playback begins at
+frame 61. The VAE decodes 41 frames for a 42-step chunk. The playback FPS only changes viewing speed.
+
+For a complete comparison, replace `--frame 60 --chunks 3` with `--full-episode`. The video starts
+with the recorded frames needed to build history. Forecasts then continue through the final recorded
+frame. Omit `--fps` to play at the dataset's original speed.
 
 Point the LeRobot runner's `--policy.path` at the trained adapter checkpoint; it loads the referenced
 base and saved processors. For direct calls with a **complete base**, load the processors alongside it:

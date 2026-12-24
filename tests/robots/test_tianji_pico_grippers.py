@@ -37,6 +37,31 @@ def test_trigger_targets_follow_each_side_without_clutch():
     step.solver.forward.assert_not_called()
 
 
+def test_gripper_clip_tolerance_keeps_commands_inside_calibration():
+    robot = Tianji(
+        TianjiConfig(
+            robot_ip="127.0.0.1",
+            gripper_clip_tolerance_rad=0.05,
+            left_gripper=Dm4310GripperConfig(motor_id=1, open_rad=0.0, closed_rad=1.4),
+            right_gripper=Dm4310GripperConfig(motor_id=2, open_rad=1.4, closed_rad=0.0),
+        )
+    )
+    robot._sdk = Mock()
+    robot._gripper_control = Mock()
+    joints = dict.fromkeys(JOINT_NAMES, 0.0)
+    robot._send_joint_action = Mock(return_value=joints.copy())
+    for invalid in (-0.06, 1.46, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="outside"):
+            robot.send_action(joints | {LEFT: invalid, RIGHT: 0.0})
+    robot._send_joint_action.assert_not_called()
+    robot._gripper_control.send_positions.assert_not_called()
+
+    sent = robot.send_action(joints | {LEFT: -0.004, RIGHT: 1.41})
+    assert sent == joints | {LEFT: 0.0, RIGHT: 1.4}
+    robot._gripper_control.send_positions.assert_called_once_with({LEFT: 0.0, RIGHT: 1.4})
+    robot._sdk = None
+
+
 def test_arm_and_gripper_dispatch_validates_before_actuation(monkeypatch, tmp_path):
     robot = Tianji(
         TianjiConfig(
