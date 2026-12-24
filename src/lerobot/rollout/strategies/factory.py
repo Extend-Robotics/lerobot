@@ -25,6 +25,7 @@ from .core import RolloutStrategy
 from .dagger import DAggerStrategy
 from .episodic import EpisodicStrategy
 from .highlight import HighlightStrategy
+from .pedal import PedalStrategy
 from .sentry import SentryStrategy
 
 if TYPE_CHECKING:
@@ -43,6 +44,8 @@ def create_strategy(config: RolloutStrategyConfig) -> RolloutStrategy:
         return BaseStrategy(config)
     if config.type == "sentry":
         return SentryStrategy(config)
+    if config.type == "pedal":
+        return PedalStrategy(config)
     if config.type == "highlight":
         return HighlightStrategy(config)
     if config.type == "dagger":

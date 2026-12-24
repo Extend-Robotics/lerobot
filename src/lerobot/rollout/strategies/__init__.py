@@ -25,6 +25,7 @@ from .dagger import DAggerEvents, DAggerPhase, DAggerStrategy
 from .episodic import EpisodicStrategy
 from .factory import create_strategy
 from .highlight import HighlightStrategy
+from .pedal import PedalStrategy
 from .sentry import SentryStrategy
 
 __all__ = [
@@ -33,6 +34,7 @@ __all__ = [
     "DAggerPhase",
     "DAggerStrategy",
     "HighlightStrategy",
+    "PedalStrategy",
     "EpisodicStrategy",
     "RolloutStrategy",
     "SentryStrategy",

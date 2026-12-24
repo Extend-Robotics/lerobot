@@ -19,7 +19,7 @@ from __future__ import annotations
 import abc
 import logging
 from dataclasses import dataclass, field
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 import draccus
 
@@ -28,6 +28,7 @@ from lerobot.configs.dataset import DatasetRecordConfig
 from lerobot.robots.config import RobotConfig
 from lerobot.teleoperators.config import TeleoperatorConfig
 from lerobot.utils.device_utils import auto_select_torch_device, is_torch_device_available
+from lerobot.utils.pedal import DEFAULT_PEDAL_DEVICE
 
 from .inference import InferenceEngineConfig, SyncInferenceConfig
 
@@ -114,6 +115,30 @@ class SentryStrategyConfig(RolloutStrategyConfig):
 
     def requires_streaming_encoding(self) -> bool:
         return True
+
+
+@RolloutStrategyConfig.register_subclass("pedal")
+@dataclass
+class PedalStrategyConfig(SentryStrategyConfig):
+    """Continuous recording with one episode per pedal press, independent of video size."""
+
+    input_device: Literal["keyboard", "pedal"] = "pedal"
+    device_path: str = DEFAULT_PEDAL_DEVICE
+    left_key: str = "KEY_A"
+    right_key: str = "KEY_C"
+
+    def __post_init__(self) -> None:
+        if self.input_device == "keyboard":
+            self.left_key = self.left_key.removeprefix("KEY_").lower()
+            self.right_key = self.right_key.removeprefix("KEY_").lower()
+            for key in (self.left_key, self.right_key):
+                if len(key) != 1 or not key.isprintable() or key == "/":
+                    raise ValueError("Pedal keyboard bindings must be single printable keys other than '/'")
+        if self.left_key == self.right_key:
+            raise ValueError("Left and right pedals must have different key codes")
+
+    def extra_dataset_features(self) -> dict[str, dict]:
+        return {"success": {"dtype": "int64", "shape": (1,), "names": None}}
 
 
 @RolloutStrategyConfig.register_subclass("highlight")
@@ -289,7 +314,7 @@ class RolloutConfig:
     # Policy (loaded from --policy.path via __post_init__)
     policy: PreTrainedConfig | None = None
 
-    # Strategy (polymorphic: --strategy.type=base|sentry|highlight|dagger|episodic,
+    # Strategy (polymorphic: --strategy.type=base|sentry|pedal|highlight|dagger|episodic,
     # or any name registered by a third-party package)
     strategy: RolloutStrategyConfig = field(default_factory=BaseStrategyConfig)
 

@@ -14,9 +14,8 @@
 
 """Non-blocking, line-oriented stdin reading.
 
-Unlike :mod:`lerobot.utils.keyboard_input`, which reads single raw bytes in cbreak
-mode for hotkeys, :class:`StdinCommandListener` assembles whole typed lines and leaves
-the terminal in canonical mode — so the two cannot share stdin.  The listener must be
+By default the listener assembles whole typed lines in canonical mode. An optional
+hotkey callback enables immediate keypresses outside slash commands. The listener must be
 the stream's *sole* consumer: it reads the file descriptor directly with ``os.read``,
 so bytes already buffered by e.g. an earlier ``input()`` call are invisible to it.
 
@@ -26,6 +25,7 @@ backend) and from piped stdin.
 
 from __future__ import annotations
 
+import codecs
 import logging
 import os
 import select
@@ -53,9 +53,12 @@ class StdinCommandListener:
         on_eof: Callable[[], None] | None = None,
         stream: IO[str] | IO[bytes] | None = None,
         poll_interval_s: float = 0.2,
+        on_key: Callable[[str], None] | None = None,
     ) -> None:
         self._on_line = on_line
         self._on_eof = on_eof
+        self._on_key = on_key
+        self._terminal_attrs = None
         # sys.stdin can itself be None (pythonw, daemonized processes).
         self._stream = stream if stream is not None else sys.stdin
         self._poll_interval_s = poll_interval_s
@@ -81,6 +84,13 @@ class StdinCommandListener:
             logger.warning("No stdin available for command input — treating as EOF")
             self._emit_eof()
             return
+        if self._on_key is not None and self._use_select and self._stream.isatty():
+            import termios
+            import tty
+
+            fd = self._stream.fileno()
+            self._terminal_attrs = termios.tcgetattr(fd)
+            tty.setcbreak(fd, termios.TCSANOW)
         self._running = True
         self._thread = Thread(target=self._run, daemon=True, name="StdinCommandListener")
         self._thread.start()
@@ -98,12 +108,25 @@ class StdinCommandListener:
         self._thread = None
         if thread is not None and thread.is_alive() and self._use_select:
             thread.join(timeout=1.0)
+        if self._terminal_attrs is not None:
+            import termios
+
+            try:
+                termios.tcsetattr(self._stream.fileno(), termios.TCSANOW, self._terminal_attrs)
+            except (termios.error, OSError, ValueError):
+                logger.warning("Unable to restore disconnected terminal")
+            self._terminal_attrs = None
 
     def _run(self) -> None:
-        if self._use_select:
-            self._run_select()
-        else:
-            self._run_blocking()
+        try:
+            if self._use_select:
+                self._run_select()
+            else:
+                self._run_blocking()
+        except Exception:
+            # Losing the only input reader must also stop the controlled session.
+            logger.exception("Input listener failed")
+            self._emit_read_error()
 
     def _run_select(self) -> None:
         """Poll the file descriptor and split lines from raw bytes.
@@ -118,6 +141,8 @@ class StdinCommandListener:
             self._emit_read_error()
             return
         buffer = b""
+        command = ""
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         while self._running:
             try:
                 ready, _, _ = select.select([fd], [], [], self._poll_interval_s)
@@ -138,10 +163,35 @@ class StdinCommandListener:
                 self._emit_line(buffer.decode(errors="replace"))
                 self._emit_eof()
                 return
+            if self._on_key is not None:
+                for char in decoder.decode(chunk):
+                    if char == "\x04":  # Ctrl-D in cbreak mode
+                        self._emit_eof()
+                        return
+                    if not command and char != "/":
+                        self._on_key(char)
+                        continue
+                    if char in "\r\n":
+                        self._echo("\n")
+                        self._emit_line(command)
+                        command = ""
+                    elif char in "\x7f\x08\x15":
+                        count = len(command) if char == "\x15" else 1
+                        self._echo("\b \b" * count)
+                        command = command[:-count]
+                    elif char.isprintable():
+                        command += char
+                        self._echo(char)
+                continue
             buffer += chunk
             while b"\n" in buffer:
                 raw, buffer = buffer.split(b"\n", 1)
                 self._emit_line(raw.decode(errors="replace"))
+
+    def _echo(self, text: str) -> None:
+        if self._terminal_attrs is not None:
+            sys.stdout.write(text)
+            sys.stdout.flush()
 
     def _run_blocking(self) -> None:
         while self._running:

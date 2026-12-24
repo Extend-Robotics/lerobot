@@ -1131,6 +1131,77 @@ def test_sentry_records_every_tick_at_default_multiplier():
     assert _recorded_actions(dataset) == [1.0, 2.0, 3.0, 4.0]
 
 
+def test_pedal_records_only_labeled_episodes(monkeypatch, tmp_path):
+    import pyarrow.parquet as pq
+
+    from lerobot.datasets import LeRobotDataset
+    from lerobot.rollout import PedalStrategyConfig, create_strategy
+
+    evdev = pytest.importorskip("evdev")
+    keys = evdev.ecodes
+    pedal = MagicMock()
+    monkeypatch.setattr("lerobot.rollout.strategies.pedal.InputDevice", lambda path: pedal)
+    pending = []
+    pedal.read_one.side_effect = lambda: pending.pop(0) if pending else None
+
+    def press(key, value=1):
+        pending.append(SimpleNamespace(type=keys.EV_KEY, code=key, value=value))
+
+    def on_tick(tick):
+        if tick == 2:
+            press(keys.KEY_C)
+        elif tick == 3:
+            press(keys.KEY_C, 2)  # held
+            press(keys.KEY_C, 0)  # released
+            press(keys.KEY_B)  # middle
+        elif tick == 5:
+            press(keys.KEY_A)
+        elif tick == 8:
+            press(keys.KEY_C)
+
+    ctx, _ = _make_loop_ctx(fps=200, multiplier=1, num_ticks=7, on_tick=on_tick)
+    cfg = PedalStrategyConfig(upload_every_n_episodes=1)
+    strategy = create_strategy(cfg)
+    ctx.runtime.cfg.dataset.push_to_hub = False
+    ctx.runtime.cfg.return_to_initial_position = False
+    ctx.data.dataset_features = _LOOP_FEATURES | cfg.extra_dataset_features()
+    root = tmp_path / "picks"
+    dataset = LeRobotDataset.create(
+        repo_id="local/rollout_picks",
+        root=root,
+        fps=200,
+        features=ctx.data.dataset_features,
+        use_videos=False,
+    )
+    ctx.data.dataset = dataset
+    push = MagicMock()
+    monkeypatch.setattr(dataset, "push_to_hub", push)
+    try:
+        strategy.setup(ctx)
+        press(keys.KEY_A)  # idle before /start
+        strategy.run(ctx)
+        assert not dataset.has_pending_frames()
+        assert dataset.num_episodes == 2
+        ctx.policy.inference.reset.assert_called_once()  # setup only
+
+        # Restart after a discarded tail. The idle press must not label the new episode.
+        ctx.runtime.shutdown_event.clear()
+        strategy.reset_control_state()
+        press(keys.KEY_A)
+        strategy.run(ctx)
+        assert dataset.num_episodes == 3
+    finally:
+        strategy.teardown(ctx)
+
+    pedal.grab.assert_called_once()
+    pedal.close.assert_called_once()
+    push.assert_not_called()
+    rows = pq.read_table(root / "data").to_pydict()
+    assert rows["episode_index"] == [0, 0, 1, 1, 1, 2]
+    assert rows["frame_index"] == [0, 1, 0, 1, 2, 0]
+    assert rows["success"] == [0, 1, 0, 0, 0, 1]
+
+
 def test_highlight_buffers_once_per_interpolation_cycle():
     from lerobot.rollout import HighlightStrategyConfig
     from lerobot.rollout.ring_buffer import RolloutRingBuffer

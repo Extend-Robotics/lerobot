@@ -162,6 +162,7 @@ _teleop_available = is_package_available("teleop")
 _placo_available = is_package_available("placo")
 _pinocchio_available = is_package_available("pin", import_name="pinocchio")
 _hidapi_available = is_package_available("hidapi", import_name="hid")
+_evdev_available = is_package_available("evdev")
 
 # Data / serialization
 _datasets_available = is_package_available("datasets")

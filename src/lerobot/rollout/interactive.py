@@ -36,6 +36,7 @@ from lerobot.utils.utils import log_say
 
 from .controller import AskResult, RolloutController, RolloutEvent
 from .inference import QueryAnswer, QueryKind
+from .strategies.pedal import PedalStrategy
 
 if TYPE_CHECKING:
     from .context import RolloutContext
@@ -123,7 +124,17 @@ class InteractiveSession:
         self.controller = RolloutController(strategy, ctx, on_event=self._on_event)
         self._runtime = ctx.runtime
         self._play_sounds = ctx.runtime.cfg.play_sounds
-        self._listener = StdinCommandListener(self._handle_line, on_eof=self._handle_eof, stream=input_stream)
+        self._pedal_help = ""
+        on_key = None
+        if isinstance(strategy, PedalStrategy) and strategy.config.input_device == "keyboard":
+            on_key = strategy.handle_key
+            self._pedal_help = (
+                f"\nPedal keys (no Enter): {strategy.config.left_key} = failure, "
+                f"{strategy.config.right_key} = success. Each saves one episode."
+            )
+        self._listener = StdinCommandListener(
+            self._handle_line, on_eof=self._handle_eof, stream=input_stream, on_key=on_key
+        )
 
         # name -> (handler, argument hint, help line); /help and the banner render from this table.
         self._commands: dict[str, tuple[Callable[[InteractiveCommand], None], str, str]] = {
@@ -158,8 +169,8 @@ class InteractiveSession:
         try:
             with _mute_system_output(), self._route_cadence_reports():
                 self._print(self._render_banner())
-                self._listener.start()
                 try:
+                    self._listener.start()
                     self.controller.serve()
                 finally:
                     self._listener.stop()
@@ -348,7 +359,7 @@ class InteractiveSession:
         usages = {name: f"/{name}{entry[1]}" for name, entry in self._commands.items()}
         width = max(len(usage) for usage in usages.values())
         lines = [f"  {usages[name]:<{width}}   {entry[2]}" for name, entry in self._commands.items()]
-        return "Available commands:\n" + "\n".join(lines)
+        return "Available commands:\n" + "\n".join(lines) + self._pedal_help
 
     def _render_banner(self) -> str:
         return (

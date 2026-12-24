@@ -85,6 +85,9 @@ class SentryStrategy(RolloutStrategy):
         """Initialise the inference engine and background push executor."""
         self._init_engine(ctx)
         self._push_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sentry-push")
+        self._setup_episode_rotation(ctx)
+
+    def _setup_episode_rotation(self, ctx: RolloutContext) -> None:
         target_mb = self.config.target_video_file_size_mb or DEFAULT_VIDEO_FILE_SIZE_IN_MB
         self._episode_duration_s = estimate_max_episode_seconds(
             ctx.data.dataset_features, ctx.runtime.cfg.fps, target_size_mb=target_mb
@@ -94,6 +97,10 @@ class SentryStrategy(RolloutStrategy):
             self._episode_duration_s,
             self.config.upload_every_n_episodes,
         )
+
+    def _prepare_frame(self, frame: dict) -> bool:
+        """Add strategy-specific fields and return whether this frame ends the episode."""
+        return False
 
     def run(self, ctx: RolloutContext) -> None:
         """Run the continuous recording loop with automatic episode rotation."""
@@ -117,7 +124,7 @@ class SentryStrategy(RolloutStrategy):
 
         start_time = time.perf_counter()
         episode_start = time.perf_counter()
-        logger.info("Sentry recording started (episode_duration=%.0fs)", episode_duration_s)
+        logger.info("Continuous recording started")
 
         try:
             while not ctx.runtime.shutdown_event.is_set():
@@ -137,6 +144,7 @@ class SentryStrategy(RolloutStrategy):
 
                 action_dict = send_next_action(obs_processed, obs, ctx, interpolator, timer)
 
+                end_episode = False
                 if action_dict is not None:
                     with timer.section("telemetry"):
                         self._log_telemetry(obs_processed, action_dict, ctx.runtime)
@@ -152,6 +160,7 @@ class SentryStrategy(RolloutStrategy):
                             # previous one); sound at any multiplier, since no ``get_action`` has run since
                             # the refill tick that produced this action.
                             frame = {**obs_frame, **action_frame, "task": engine.dispatched_task}
+                            end_episode = self._prepare_frame(frame)
                             # ``add_frame`` writes to the in-progress episode buffer; the
                             # background pusher only ever touches *finalised* episode
                             # artifacts on disk.  The two operate on disjoint state, so
@@ -163,7 +172,7 @@ class SentryStrategy(RolloutStrategy):
                 # video has crossed DEFAULT_VIDEO_FILE_SIZE_IN_MB by now,
                 # keeping push_to_hub efficient (uploads complete files).
                 elapsed = time.perf_counter() - episode_start
-                if elapsed >= episode_duration_s:
+                if end_episode or elapsed >= episode_duration_s:
                     self._checked_save_episode(dataset)
                     logger.info(
                         "Episode saved (total: %d, elapsed: %.1fs)",
@@ -301,6 +310,8 @@ class SentryStrategy(RolloutStrategy):
         The executor's max_workers=1 guarantees at most one push runs at
         a time; submitted tasks are queued rather than dropped.
         """
+        if cfg.dataset is None or not cfg.dataset.push_to_hub:
+            return
         if self._push_executor is None:
             return
         if self._dataset_poisoned:

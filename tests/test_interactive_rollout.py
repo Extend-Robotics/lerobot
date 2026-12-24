@@ -745,7 +745,7 @@ def test_count_queued_actions_reads_both_queue_conventions():
 # --- Sentry strategy: restartable run() segments + dispatched-action task labels ---
 
 
-def _make_sentry(monkeypatch):
+def _make_sentry(monkeypatch, strategy=None):
     from lerobot.rollout import SentryStrategy, SentryStrategyConfig
 
     # Keep setup independent of camera features and never rotate episodes mid-test.
@@ -765,22 +765,65 @@ def _make_sentry(monkeypatch):
     dataset = MagicMock()
     robot = MagicMock()
     robot.get_observation.return_value = {"joint.pos": 0.0}
-    stop_event = Event()
+    stop_event = LinkedEvent(Event())
 
     ctx = _loop_ctx(
         engine,
         robot,
         stop_event=stop_event,
         fps=200.0,
+        interactive=True,
         return_to_initial_position=False,
         task="pick up the cube",
         dataset=SimpleNamespace(push_to_hub=False, tags=None, private=False),
     )
     ctx.data.dataset = dataset
 
-    strategy = SentryStrategy(SentryStrategyConfig())
+    if strategy is None:
+        strategy = SentryStrategy(SentryStrategyConfig())
     strategy.setup(ctx)
     return strategy, ctx, dataset, engine, stop_event
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX terminal")
+def test_keyboard_pedal_and_slash_commands_share_one_terminal(monkeypatch):
+    import termios
+
+    from lerobot.rollout import PedalStrategy, PedalStrategyConfig
+
+    strategy = PedalStrategy(PedalStrategyConfig(input_device="keyboard"))
+    _, ctx, dataset, engine, stop_event = _make_sentry(monkeypatch, strategy)
+    saved = []
+
+    def save():
+        frame = dataset.add_frame.call_args.args[0]
+        label = frame["success"]  # [1] outcome on the last frame
+        saved.append(label.item())  # [1] -> scalar
+
+    dataset.save_episode.side_effect = save
+    master, slave = os.openpty()
+    with os.fdopen(master, "wb", buffering=0) as keys, os.fdopen(slave, "rb") as terminal:
+        original = termios.tcgetattr(slave)
+        session = InteractiveSession(strategy, ctx, input_stream=terminal)
+        thread = _start_session_thread(session)
+        try:
+            assert _wait_for(lambda: not (termios.tcgetattr(slave)[3] & termios.ICANON))
+            keys.write(b"c/start\n")
+            assert _wait_for(lambda: dataset.add_frame.call_count >= 2)
+            keys.write(b"b/subtask catch a cube\n")
+            assert _wait_for(lambda: engine.task == "catch a cube")
+            keys.write(b"ccc")  # one success, no Enter, held-key repeats ignored
+            assert _wait_for(lambda: saved == [1])
+            keys.write(b"a")
+            assert _wait_for(lambda: saved == [1, 0])
+            keys.write(b"/stop\n")
+            _join_session(thread)
+            assert saved == [1, 0]
+            assert termios.tcgetattr(slave) == original
+        finally:
+            stop_event.parent.set()
+            _join_session(thread)
+            strategy.teardown(ctx)
 
 
 def test_sentry_run_is_restartable_and_finalizes_only_in_teardown(monkeypatch):
@@ -871,6 +914,7 @@ def test_sentry_tail_save_failure_poisons_dataset_and_reraises(monkeypatch):
 def test_sentry_queued_push_rechecks_poison_before_uploading(monkeypatch):
     """A push that passed the submit-time check must re-check before uploading."""
     strategy, ctx, dataset, _engine, _stop_event = _make_sentry(monkeypatch)
+    ctx.runtime.cfg.dataset.push_to_hub = True
 
     # Holding the episode lock parks the submitted push at its lock acquisition,
     # exactly like a still-running previous push would.

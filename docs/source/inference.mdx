@@ -81,6 +81,32 @@ lerobot-rollout \
 | `--dataset.repo_id`                    | **Required.** Hub repository for the recorded dataset | --      |
 | `--dataset.push_to_hub`                | Whether to push to Hub on teardown                    | true    |
 
+### Pedal (`--strategy.type=pedal`)
+
+Record continuously and end each episode with a foot switch.
+The left pedal saves a failed attempt with `success=0` on every frame. The right
+pedal sets `success=1` on the frame that receives the press and saves the episode.
+Both keep the policy running without resetting the robot.
+
+For a pedal that types letters, use `--strategy.input_device=keyboard` with
+`--strategy.left_key=a` and `--strategy.right_key=c`. The middle key (`b`) is unused.
+With `--interactive=true`, keep the rollout terminal focused. This works over SSH
+with a terminal allocated. Tap a pedal without Enter. Typing `/` switches to command
+entry until Enter, so letters in commands never label an episode. Repeats of the
+same key within 0.75 seconds are ignored. Without interactive mode the strategy
+uses the same keyboard listener as DAgger.
+
+For a dedicated Linux USB device, use `--strategy.input_device=pedal` and
+set `--strategy.device_path` to the switch's keyboard event device. The defaults are
+`/dev/input/by-id/usb-PCsensor_FootSwitch-event-kbd`, `--strategy.left_key=KEY_A`,
+and `--strategy.right_key=KEY_C`. The strategy takes exclusive input from this device
+so its keys stay out of the interactive prompt. Use a dedicated switch.
+
+As with Sentry, supply a dataset and set `--dataset.push_to_hub=false` for local collection.
+Video size never ends an episode. With `--interactive=true`, use `/start` to begin.
+Press a pedal before `/reset` or `/stop` to keep the last attempt. Ending a run
+discards frames since the last pedal press.
+
 ### Highlight (`--strategy.type=highlight`)
 
 Autonomous rollout with on-demand recording via a memory-bounded ring buffer. The robot runs continuously while the buffer captures the last N seconds of telemetry. Press the save key to flush the buffer and start live recording; press it again to save the episode.
@@ -436,7 +462,7 @@ strategy.teardown(ctx)  # teardown stays with the caller
 | `--display_data`                  | Stream telemetry to Rerun visualization                           | false   |
 | `--display_ip` / `--display_port` | Remote Rerun server address                                       | --      |
 | `--interpolation_multiplier`      | Robot commands per policy action (control at `fps × N` Hz)        | 1       |
-| `--interactive`                   | Chat session on stdin; robot idles until `/start` (base, sentry, corrections-only DAgger)  | false   |
+| `--interactive`                   | Start the policy with `/start` (base, sentry, pedal, corrections-only DAgger)             | false   |
 | `--use_torch_compile`             | Enable `torch.compile` for inference                              | false   |
 | `--resume`                        | Resume a previous recording session                               | false   |
 | `--play_sounds`                   | Vocal synthesis for events                                        | true    |

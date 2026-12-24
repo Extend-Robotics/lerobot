@@ -23,6 +23,7 @@ Strategies
 ----------
     --strategy.type=base       Autonomous rollout, no recording
     --strategy.type=sentry     Continuous recording with auto-upload
+    --strategy.type=pedal      End each episode with the left (failure) or right (success) pedal
     --strategy.type=highlight  Ring buffer + keystroke save
     --strategy.type=dagger     Human-in-the-loop (DAgger / RaC)
     --strategy.type=episodic   Episode-oriented recording with reset phases
