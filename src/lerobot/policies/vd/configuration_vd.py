@@ -13,6 +13,12 @@ class VDConfig(PreTrainedConfig):
     image_keys: list[str] | None = None
     image_key: str | None = None
     n_obs_steps: int = 1
+    max_state_dim: int = 32
+    use_state: bool = False
+    # Relative targets use the raw state at the start of each chunk, independently of use_state.
+    use_relative_actions: bool = False
+    relative_exclude_joints: list[str] = field(default_factory=lambda: ["gripper"])
+    action_feature_names: list[str] | None = None  # Filled from dataset metadata by make_policy.
     chunk_size: int = 16
     n_action_steps: int = 8
     num_inference_steps: int = 10
@@ -28,6 +34,7 @@ class VDConfig(PreTrainedConfig):
         default_factory=lambda: {
             "VISUAL": NormalizationMode.IDENTITY,  # DINOv3 applies its own ImageNet normalization.
             "ACTION": NormalizationMode.MIN_MAX,
+            "STATE": NormalizationMode.MIN_MAX,
         }
     )
 
@@ -79,6 +86,12 @@ class VDConfig(PreTrainedConfig):
                 raise ValueError(f"Expected an RGB image feature with shape (3, H, W) at {key!r}.")
         if self.action_dim < 1:
             raise ValueError("VDPolicy requires a nonempty vector action feature.")
+        if self.use_relative_actions:
+            state = self.robot_state_feature
+            if state is None or len(state.shape) != 1 or state.shape[0] < self.action_dim:
+                raise ValueError(
+                    "VD relative actions require observation.state covering all action dimensions."
+                )
 
     def get_optimizer_preset(self) -> AdamWConfig:
         return AdamWConfig(lr=self.optimizer_lr, weight_decay=self.optimizer_weight_decay)

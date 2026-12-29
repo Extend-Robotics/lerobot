@@ -33,6 +33,7 @@ import lerobot.datasets.lerobot_dataset as lerobot_dataset_module
 from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 from lerobot.datasets.dataset_reader import DatasetReader
 from lerobot.datasets.dataset_writer import DatasetWriter
+from lerobot.datasets.io_utils import write_info
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from tests.fixtures.constants import DEFAULT_FPS, DUMMY_REPO_ID
 
@@ -494,6 +495,23 @@ def test_resume_freshly_created_empty_dataset(tmp_path):
     assert resumed.meta.total_frames == 0
     assert resumed.meta.tasks is None
     assert resumed.meta.episodes is None
+
+
+@pytest.mark.parametrize("counter", ["total_episodes", "total_frames"])
+def test_resume_rejects_inconsistent_metadata(tmp_path: Path, counter: str) -> None:
+    root = tmp_path / "interrupted"
+    dataset = LeRobotDataset.create(
+        repo_id=DUMMY_REPO_ID, fps=DEFAULT_FPS, features=SIMPLE_FEATURES, root=root
+    )
+    dataset.add_frame(_make_frame())  # state [2] for a single frame
+    dataset.save_episode()
+    dataset.finalize()
+
+    # An interrupted flush can leave info.json ahead of the episode parquet.
+    setattr(dataset.meta.info, counter, 2)
+    write_info(dataset.meta.info, root)
+    with pytest.raises(ValueError, match="Cannot resume recording"):
+        LeRobotDataset.resume(repo_id=DUMMY_REPO_ID, root=root)
 
 
 def test_resume_creates_writer(tmp_path):

@@ -7,10 +7,14 @@ import torch
 from lerobot.configs.types import PipelineFeatureType, PolicyFeature
 from lerobot.lerobot_types import RobotObservation
 from lerobot.processor import (
+    AbsoluteActionsProcessorStep,
+    NormalizerProcessorStep,
     ObservationProcessorStep,
     PolicyAction,
     PolicyProcessorPipeline,
     ProcessorStepRegistry,
+    RelativeActionsProcessorStep,
+    UnnormalizerProcessorStep,
     load_pretrained_policy_processors,
     make_default_policy_processor_steps,
     make_policy_processor_pipelines,
@@ -65,6 +69,15 @@ class VDDINOv3ImageProcessorStep(ObservationProcessorStep):
         return {**features, PipelineFeatureType.OBSERVATION: {**observations, self.image_key: resized}}
 
 
+def _relative_step(config: VDConfig) -> RelativeActionsProcessorStep:
+    return RelativeActionsProcessorStep(
+        enabled=config.use_relative_actions,
+        exclude_joints=config.relative_exclude_joints,
+        action_names=config.action_feature_names,
+        require_state=True,
+    )
+
+
 def make_vd_pre_post_processors(
     config: VDConfig,
     dataset_stats: dict[str, dict[str, torch.Tensor]] | None = None,
@@ -72,20 +85,30 @@ def make_vd_pre_post_processors(
     PolicyProcessorPipeline[dict[str, Any], dict[str, Any]],
     PolicyProcessorPipeline[PolicyAction, PolicyAction],
 ]:
-    """Prepare DINOv3 pixels and scale actions to and from network units."""
+    """Prepare DINOv3 pixels and convert between absolute commands and network targets.
+
+    With relative actions, supply action statistics computed on offsets using the same
+    chunk size and excluded joints. State statistics always describe absolute positions.
+    """
     require_package("transformers", extra="vd")
     processor = DINOv3ViTImageProcessor.from_pretrained(config.encoder_name_or_path)
     cameras = [VDDINOv3ImageProcessorStep(key, processor.to_dict()) for key in config.resolved_image_keys]
     steps = make_default_policy_processor_steps(config, dataset_stats, normalizer_device=config.device)
+    relative_step = _relative_step(config)
     return make_policy_processor_pipelines(
         input_steps=[
             steps.rename_observations,
             steps.add_batch_dim,
             steps.to_device,
+            relative_step,
             steps.normalize,
             *cameras,
         ],
-        output_steps=[steps.unnormalize, steps.to_cpu],
+        output_steps=[
+            steps.unnormalize,
+            AbsoluteActionsProcessorStep(enabled=config.use_relative_actions, relative_step=relative_step),
+            steps.to_cpu,
+        ],
     )
 
 
@@ -103,14 +126,40 @@ def make_vd_pre_post_processors_from_pretrained(
     PolicyProcessorPipeline[dict[str, Any], dict[str, Any]],
     PolicyProcessorPipeline[PolicyAction, PolicyAction],
 ]:
+    # Older VD checkpoints have no relative/absolute steps. Apply the trainer's paired
+    # overrides after loading so the generic loader can still validate all other keys.
+    pre_overrides = dict(preprocessor_overrides or {})
+    post_overrides = dict(postprocessor_overrides or {})
+    relative_options = pre_overrides.pop("relative_actions_processor", None)
+    absolute_options = post_overrides.pop("absolute_actions_processor", None)
     pre, post = load_pretrained_policy_processors(
         pretrained_path,
         revision=revision,
-        preprocessor_overrides=preprocessor_overrides,
-        postprocessor_overrides=postprocessor_overrides,
+        preprocessor_overrides=pre_overrides,
+        postprocessor_overrides=post_overrides,
         preprocessor_config_filename=preprocessor_config_filename,
         postprocessor_config_filename=postprocessor_config_filename,
     )
+    relative = next((s for s in pre.steps if isinstance(s, RelativeActionsProcessorStep)), None)
+    if relative_options is not None or absolute_options is not None:
+        relative = replace(relative or _relative_step(config), **(relative_options or {}))
+        absolute = AbsoluteActionsProcessorStep(
+            relative_step=relative, **({"enabled": relative.enabled} | (absolute_options or {}))
+        )
+        if absolute.enabled != relative.enabled:
+            raise ValueError("VD relative and absolute action steps must be enabled together.")
+        inputs = [s for s in pre.steps if not isinstance(s, RelativeActionsProcessorStep)]
+        outputs = [s for s in post.steps if not isinstance(s, AbsoluteActionsProcessorStep)]
+        before = next(i for i, s in enumerate(inputs) if isinstance(s, NormalizerProcessorStep))
+        after = next(i for i, s in enumerate(outputs) if isinstance(s, UnnormalizerProcessorStep))
+        inputs.insert(before, relative)
+        outputs.insert(after + 1, absolute)
+        pre.steps, post.steps = inputs, outputs
+    elif config.use_relative_actions and (relative is None or not relative.enabled):
+        raise ValueError(
+            "This VD checkpoint uses absolute actions. Fine-tune with relative action stats first."
+        )
+
     # Older policies bundled the image processor under encoder/ and ran it in the model.
     if not any(isinstance(step, VDDINOv3ImageProcessorStep) for step in pre.steps):
         require_package("transformers", extra="vd")

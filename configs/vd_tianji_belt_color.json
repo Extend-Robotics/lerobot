@@ -1,41 +1,46 @@
 {
   "dataset": {
-    "repo_id": "local/tianji_belt_color",
-    "root": "/home/oleg/extend_lerobot/lerobot/datasets/tianji_belt_color",
+    "repo_id": "local/tianji_belt_color_merged",
+    "root": "/home/oleg/extend_lerobot/lerobot/datasets/tanji_color/tianji_belt_color_merged",
     "eval_split": 0.0
   },
   "policy": {
     "type": "vd",
     "chunk_size": 30,
-    "n_action_steps": 15,
+    "n_action_steps": 30,
     "device": "cuda",
+    "hidden_size": 384,
+    "num_heads": 12,
     "compile_model": true,
     "compile_mode": "default",
+    "optimizer_lr": 5e-5,
     "image_keys": [
       "observation.images.head_camera",
       "observation.images.left_wrist_camera",
       "observation.images.right_wrist_camera"
     ],
     "scheduler_warmup_steps": 1000,
-    "scheduler_decay_steps": 500000,
+    "scheduler_decay_steps": 1000000,
     "push_to_hub": false
   },
   "accelerator": {
     "mixed_precision": "bf16",
     "gradient_accumulation": {
-      "steps": 16
+      "steps": 32
     }
   },
-  "job_name": "vd_tianji_belt_color",
-  "output_dir": "outputs/train/vd_tianji_belt_color",
+  "job_name": "vd_tianji_belt_color_dagger",
+  "output_dir": "outputs/train/vd_tianji_belt_color_dagger",
   "batch_size": 16,
   "num_workers": 4,
-  "steps": 500000,
+  "steps": 1000000,
   "log_freq": 100,
-  "save_freq": 50000,
+  "save_freq": 100000,
   "eval_steps": 0,
   "env_eval_freq": 0,
   "wandb": {
-    "enable": true
+    "enable": true,
+    "disable_artifact": true,
+    "project": "pickplace"
   }
 }

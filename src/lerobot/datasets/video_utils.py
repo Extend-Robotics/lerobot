@@ -875,8 +875,9 @@ class _CameraEncoderThread(threading.Thread):
 
             av.logging.restore_default_callback()
 
-            # Get stats and put on result queue
-            if frame_count >= 2:
+            # The tracker counts sampled pixels, so a single frame already supplies
+            # enough vectors for per-channel statistics.
+            if frame_count > 0:
                 stats = stats_tracker.get_statistics()
                 self.result_queue.put(("ok", stats))
             else:

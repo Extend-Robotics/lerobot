@@ -15,10 +15,11 @@ from typing import TYPE_CHECKING, Any, Self
 import torch
 from einops import rearrange, reduce
 from torch import Tensor, nn
+import torch.nn.functional as F  # noqa: N812
 
 from lerobot.optim.optimizers import OptimizerParams
 from lerobot.policies.pretrained import PreTrainedPolicy
-from lerobot.utils.constants import ACTION
+from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.import_utils import _transformers_available, require_package
 
 from .configuration_vd import VDConfig
@@ -109,19 +110,29 @@ class VDPolicy(PreTrainedPolicy):
         """Predict the full action chunk from the preprocessed camera frames."""
         self.eval()
         images = self._images(batch)  # [B, M, 3, H, W]
-        return self.model.sample_actions(images, noise=noise)  # [B, T, A]
+
+        state = None
+        if self.config.use_state:
+            state = batch[OBS_STATE]  #[B, S]
+
+        return self.model.sample_actions(images, state=state, noise=noise)  # [B, T, A]
 
     def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, None]:
         """Average the flow-matching loss over actions inside the episode."""
         images = self._images(batch)  # [B, M, 3, H, W]
         actions = batch[ACTION]  # [B, T, A]
+
+        state = None
+        if self.config.use_state:
+            state = batch[OBS_STATE]  #[B, S]
+    
         action_is_pad = batch.get("action_is_pad")  # [B, T] or None
         if action_is_pad is not None:
             # PushT fills the tail with the lower action bound before interpolation.
             pad_mask = rearrange(action_is_pad, "b t -> b t 1")  # [B, T, 1]
             actions = actions.masked_fill(pad_mask, -1.0)  # [B, T, A]
 
-        losses = self.model(images, actions)  # [B, T]
+        losses = self.model(images, actions, state=state)  # [B, T]
         if action_is_pad is None:
             loss = reduce(losses, "b t ->", "mean")  # scalar
             return loss, None
@@ -163,6 +174,23 @@ class VDModel(nn.Module):
         )
         self.cache_k_proj = nn.Linear(vision.hidden_size, config.hidden_size, bias=False)
         self.cache_v_proj = nn.Linear(vision.hidden_size, config.hidden_size, bias=False)
+
+        if self.config.use_state:
+            self.state_embed = nn.Sequential(
+                nn.Linear(self.config.max_state_dim, config.hidden_size),
+                nn.SiLU(),
+                nn.Linear(config.hidden_size, config.hidden_size),
+                )
+
+            self.state_k_proj = nn.ModuleList(
+                nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+                for _ in range(vision.num_hidden_layers)
+            )
+            self.state_v_proj = nn.ModuleList(
+                nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+                for _ in range(vision.num_hidden_layers)
+            )
+
         # Each view uses the same spatial positions. Tag its projected tokens with a camera identity.
         self.num_cameras = len(config.resolved_image_keys)
         self.camera_embeddings = None
@@ -181,8 +209,8 @@ class VDModel(nn.Module):
             tagged, "batch camera token width -> batch (camera token) width"
         )  # [B, M * N, E * F]
 
-    def encode(self, pixels: Tensor) -> "ActionExpertContext":
-        """Encode all views independently in one DINOv3 batch, once for all flow steps."""
+    def encode_views_and_state(self, pixels: Tensor, state_kv: Tensor | None = None) -> list[tuple[Tensor, Tensor]]:
+        """Share the camera-tagged DINOv3 features between action experts."""
         if pixels.ndim == 4:
             pixels = rearrange(pixels, "batch rgb h w -> batch 1 rgb h w")  # [B, 3, H, W] -> [B, 1, 3, H, W]
         if pixels.shape[1] != self.num_cameras:
@@ -193,10 +221,20 @@ class VDModel(nn.Module):
         cache = self._get_vision_cache(frames)  # per layer, two [B * M, N, E * F] tensors
         if self.camera_embeddings is not None:
             identity = self.camera_embeddings.to(cache[0][0].dtype)  # [1, M, 1, E * F]
-            for index, (key, value) in enumerate(cache):
-                merged_key = self._merge_camera_tokens(key, identity)  # [B, M * N, E * F]
-                merged_value = self._merge_camera_tokens(value, identity)  # [B, M * N, E * F]
-                cache[index] = (merged_key, merged_value)  # two [B, M * N, E * F] tensors
+        for index, (key, value) in enumerate(cache):
+            if self.camera_embeddings is not None:
+                key = self._merge_camera_tokens(key, identity)  # [B, M * N, E * F]
+                value = self._merge_camera_tokens(value, identity)  # [B, M * N, E * F]
+            if state_kv is not None:
+                state_k, state_v = state_kv[index]  # each [B, 1, D]
+                key = torch.cat((key,state_k), dim=1)
+                value = torch.cat((value,state_v), dim=1)
+            cache[index] = (key, value)  # two [B, M * N, E * F] tensors
+        return cache  # per layer, two [B, M * N, E * F] tensors
+
+    def encode(self, pixels: Tensor, state_kv: Tensor | None = None) -> "ActionExpertContext":
+        """Encode all views independently in one DINOv3 batch, once for all flow steps."""
+        cache = self.encode_views_and_state(pixels, state_kv)  # per layer, two [B, M * N, E * F] tensors
         return self.action_expert.prepare_context(
             encoder_kv_states=cache,
             batch_size=pixels.shape[0],
@@ -209,7 +247,7 @@ class VDModel(nn.Module):
         """Predict velocity for noisy actions [B, T, A] at flow times [B]."""
         return self.action_expert.forward_with_context(x, t, context=cond)  # [B, T, A]
 
-    def forward(self, images: Tensor, actions: Tensor) -> Tensor:
+    def forward(self, images: Tensor, actions: Tensor, state: Tensor | None = None) -> Tensor:
         """Return the squared velocity error per action, shaped (batch, chunk_size)."""
         noise = torch.randn_like(actions)  # [B, T, A]
         time = torch.rand(actions.shape[0], device=actions.device, dtype=actions.dtype)  # [B]
@@ -219,7 +257,9 @@ class VDModel(nn.Module):
         weighted_actions = t * actions  # [B, T, A]
         x_t = weighted_noise + weighted_actions  # [B, T, A]
 
-        context = self.encode(images)  # per layer, keys and values [B, M * N, E, F]
+        state_kv = self.state_ctx(state)
+
+        context = self.encode(images, state_kv)  # per layer, keys and values [B, M * N, E, F]
         predicted_velocity = self.velocity(x_t, time, context)  # [B, T, A]
         target_velocity = actions - noise  # [B, T, A]
         error = predicted_velocity - target_velocity  # [B, T, A]
@@ -227,7 +267,7 @@ class VDModel(nn.Module):
         return reduce(squared_error, "b t a -> b t", "mean")  # [B, T]
 
     @torch.no_grad()
-    def sample_actions(self, images: Tensor, noise: Tensor | None = None) -> Tensor:
+    def sample_actions(self, images: Tensor, state: Tensor | None = None, noise: Tensor | None = None) -> Tensor:
         """Integrate from Gaussian noise at t=0 to an action chunk at t=1."""
         shape = (images.shape[0], self.config.chunk_size, self.config.action_dim)  # [B, T, A]
         if noise is None:
@@ -235,7 +275,9 @@ class VDModel(nn.Module):
         elif noise.shape != shape:
             raise ValueError(f"Expected noise of shape {shape}, got {tuple(noise.shape)}.")
 
-        context = self.encode(images)  # per layer, keys and values [B, M * N, E, F]
+        state_kv = self.state_ctx(state)
+
+        context = self.encode(images, state_kv)  # per layer, keys and values [B, M * N, E, F]
         x_t = noise  # [B, T, A]
         num_steps = self.config.num_inference_steps
         # The shared OpenPI integrator runs in the opposite time direction.
@@ -284,7 +326,27 @@ class VDModel(nn.Module):
             hidden = hidden + mlp_update  # [B, N, V]
         return cache  # per layer, keys and values [B, N, E * F]
 
+    def state_ctx(self, state: Tensor | None = None) -> list[tuple[Tensor, Tensor]] | None:
+        if state is None:
+            return None
+        
+        state = rearrange(state, "batch state -> batch 1 state")  # [B, S] → [B, 1, S]
 
+        padding = self.config.max_state_dim - state.shape[-1]
+        if padding < 0:
+            raise ValueError("State dim is above max dim")
+        state = F.pad(state, (0, padding))
+        state_embed = self.state_embed(state)
+
+        ctx = []
+        for (k_proj, v_proj) in zip(self.state_k_proj, self.state_v_proj):
+            state_k = k_proj(state_embed)
+            state_v = v_proj(state_embed)
+            ctx.append((state_k, state_v))
+
+        return ctx
+        
+        
 def _build_vision_encoder(
     source: str, checkpoint: str | Path | None, hub_kwargs: dict[str, Any] | None
 ) -> "DINOv3ViTModel":

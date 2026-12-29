@@ -114,11 +114,13 @@ class RelativeActionsProcessorStep(ProcessorStep):
         exclude_joints: Joint names to keep absolute (not converted to relative).
         action_names: Action dimension names from dataset metadata, used to build
             the mask from exclude_joints. If None, all dims are converted.
+        require_state: Reject missing observations instead of reusing a stale reference.
     """
 
     enabled: bool = False
     exclude_joints: list[str] = field(default_factory=list)
     action_names: list[str] | None = None
+    require_state: bool = False
     _last_state: torch.Tensor | None = field(default=None, init=False, repr=False)
     _count_queued_actions: Callable[[], int] | None = field(default=None, init=False, repr=False)
 
@@ -144,6 +146,8 @@ class RelativeActionsProcessorStep(ProcessorStep):
     def __call__(self, transition: EnvTransition) -> EnvTransition:
         observation = transition.get(TransitionKey.OBSERVATION, {})
         state = observation.get(OBS_STATE) if observation else None
+        if self.enabled and self.require_state and state is None:
+            raise ValueError(f"Relative actions require {OBS_STATE} in the input batch.")
 
         # Cache state for the paired AbsoluteActionsProcessorStep -- but hold it for as long
         # as the policy is still serving the chunk that was generated against it. A fresh
@@ -184,6 +188,7 @@ class RelativeActionsProcessorStep(ProcessorStep):
             "enabled": self.enabled,
             "exclude_joints": self.exclude_joints,
             "action_names": self.action_names,
+            **({"require_state": True} if self.require_state else {}),
         }
 
     def transform_features(

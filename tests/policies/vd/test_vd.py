@@ -17,7 +17,7 @@ from lerobot.policies import (
     make_pre_post_processors,
 )
 from lerobot.policies.vd import VDModel, VDPolicy
-from lerobot.processor import make_default_pre_post_processors
+from lerobot.processor import bind_relative_anchor, make_default_pre_post_processors
 from lerobot.utils.constants import ACTION, OBS_IMAGE, OBS_STATE
 from tests.fixtures.vd import save_tiny_dinov3
 
@@ -205,6 +205,106 @@ def test_processors(policy):
     restored = post(batch[ACTION])  # [1, 3]
     expected_actions = rearrange(actions, "a -> 1 a")  # [1, 3]
     torch.testing.assert_close(restored, expected_actions)
+
+
+@pytest.mark.parametrize("use_state", [False, True])
+def test_relative_action_chunk_round_trip(tiny_config, metadata, use_state):
+    # B = 2 samples, T = 2 targets, A = 3 commands, S = 5 state channels.
+    metadata.features[ACTION]["names"] = ["arm.pos", "left_gripper.pos", "right_gripper.pos"]
+    config = replace(tiny_config, use_relative_actions=True, use_state=use_state)
+    policy = make_policy(config, ds_meta=metadata)
+    state_min = torch.zeros(5)  # [S]
+    state_max = torch.full((5,), 20.0)  # [S]
+    action_min = torch.tensor([-4.0, 0.0, 0.0])  # [A], arm offsets and absolute grippers
+    action_max = torch.tensor([4.0, 1.0, 1.0])  # [A]
+    stats = {
+        OBS_STATE: {"min": state_min, "max": state_max},
+        ACTION: {"min": action_min, "max": action_max},
+    }
+    pre, post = make_pre_post_processors(policy.config, dataset_stats=stats)
+    image = torch.rand(2, 3, 32, 48)  # [B, RGB, height, width]
+    state = torch.tensor([[10.0, 1.0, 0.5, 0.0, 0.0], [5.0, 0.5, 1.0, 0.0, 0.0]])  # [B, S]
+    actions = torch.tensor(
+        [[[12.0, 0.5, 1.0], [6.0, 0.0, 0.5]], [[5.0, 1.0, 0.0], [9.0, 0.5, 0.5]]]
+    )  # [B, T, A]
+    batch = pre({OBS_IMAGE: image, OBS_STATE: state, ACTION: actions})  # [B, S] and [B, T, A]
+    expected = torch.tensor(
+        [[[0.5, 0.0, 1.0], [-1.0, -1.0, 0.0]], [[0.0, 1.0, -1.0], [1.0, 0.0, 0.0]]]
+    )  # [B, T, A], subtract the same raw state across T before normalization
+    torch.testing.assert_close(batch[ACTION], expected)  # [B, T, A]
+    restored = post(batch[ACTION])  # [B, T, A]
+    torch.testing.assert_close(restored, actions)  # [B, T, A]
+
+
+def test_relative_action_queue_after_reload(tiny_config, metadata, tmp_path):
+    # B = 1 sample, T = 4 predictions, A = 3 commands, S = 5 state channels.
+    metadata.features[ACTION]["names"] = ["arm.pos", "gripper.pos", "wrist.pos"]
+    config = replace(tiny_config, use_relative_actions=True, relative_exclude_joints=["wrist"])
+    policy = make_policy(config, ds_meta=metadata)
+    pre, post = make_pre_post_processors(config)
+    pre.save_pretrained(tmp_path)
+    post.save_pretrained(tmp_path)
+    pre, post = make_pre_post_processors(config, pretrained_path=tmp_path)
+    assert bind_relative_anchor(policy, pre) is not None
+
+    image = torch.rand(3, 32, 48)  # [RGB, height, width]
+    start = torch.tensor([10.0, 2.0, 3.0, 0.0, 0.0])  # [S]
+    moved = torch.tensor([20.0, 5.0, 7.0, 0.0, 0.0])  # [S]
+    chunk = torch.ones(1, 4, 3)  # [B, T, A]
+    first = torch.tensor([[11.0, 3.0, 1.0]])  # [B, A]
+    next_chunk = torch.tensor([[21.0, 6.0, 1.0]])  # [B, A]
+    with patch.object(policy, "predict_action_chunk", return_value=chunk):
+        # Only two actions are served from each prediction. Refresh the reference on tick three.
+        for state, expected in [(start, first), (moved, first), (moved, next_chunk)]:
+            batch = pre({OBS_IMAGE: image, OBS_STATE: state})  # [S] -> [B, S]
+            relative = policy.select_action(batch)  # [B, A]
+            absolute = post(relative)  # [B, A]
+            torch.testing.assert_close(absolute, expected)  # [B, A]
+    with pytest.raises(ValueError, match="observation.state"):
+        pre({OBS_IMAGE: image})  # [RGB, height, width] without a state reference
+    pre.reset()
+    with pytest.raises(RuntimeError, match="no state has been cached"):
+        post(relative)  # [B, A]
+
+
+def test_relative_actions_require_state(tiny_config, metadata):
+    del metadata.features[OBS_STATE]
+    config = replace(tiny_config, use_relative_actions=True)
+    with pytest.raises(ValueError, match="observation.state"):
+        make_policy(config, ds_meta=metadata)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_relative_finetuning_overrides(tiny_config, metadata, tmp_path, legacy):
+    # B = 1 sample, A = 3 commands, S = 5 state channels.
+    metadata.features[ACTION]["names"] = ["arm.pos", "gripper.pos", "wrist.pos"]
+    policy = make_policy(tiny_config, ds_meta=metadata)
+    if legacy:
+        from transformers.models.dinov3_vit import DINOv3ViTImageProcessor
+
+        pre, post = make_default_pre_post_processors(policy.config)
+        processor = DINOv3ViTImageProcessor.from_pretrained(tiny_config.encoder_name_or_path)
+        processor.save_pretrained(tmp_path / "encoder")
+    else:
+        pre, post = make_pre_post_processors(policy.config)
+    pre.save_pretrained(tmp_path)
+    post.save_pretrained(tmp_path)
+    config = replace(policy.config, use_relative_actions=True, relative_exclude_joints=[])
+    options = {"enabled": True, "exclude_joints": [], "action_names": config.action_feature_names}
+    pre, post = make_pre_post_processors(
+        config,
+        pretrained_path=tmp_path,
+        preprocessor_overrides={"relative_actions_processor": options},
+        postprocessor_overrides={"absolute_actions_processor": {"enabled": True}},
+    )
+    image = torch.rand(3, 32, 48)  # [RGB, height, width]
+    state = torch.tensor([10.0, 1.0, 2.0, 0.0, 0.0])  # [S]
+    actions = torch.tensor([[12.0, 0.0, 5.0]])  # [B, A]
+    batch = pre({OBS_IMAGE: image, OBS_STATE: state, ACTION: actions})  # [B, S] and [B, A]
+    expected = torch.tensor([[2.0, -1.0, 3.0]])  # [B, A], including the gripper
+    torch.testing.assert_close(batch[ACTION], expected)  # [B, A]
+    restored = post(batch[ACTION])  # [B, A]
+    torch.testing.assert_close(restored, actions)  # [B, A]
 
 
 def test_multi_camera_cache(tiny_config, metadata):

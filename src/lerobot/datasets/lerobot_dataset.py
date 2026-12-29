@@ -979,6 +979,19 @@ class LeRobotDataset(torch.utils.data.Dataset):
             token=token,
         )
 
+        # Resume chooses the next data and video files from the last persisted
+        # episode. Stale metadata after an interrupted flush can overwrite them.
+        episodes = obj.meta.episodes
+        saved_episodes = len(episodes) if episodes is not None else 0
+        saved_frames = episodes[-1]["dataset_to_index"] if saved_episodes else 0
+        if saved_episodes != obj.meta.total_episodes or saved_frames != obj.meta.total_frames:
+            raise ValueError(
+                f"Cannot resume recording in {obj.meta.root}: info.json reports "
+                f"{obj.meta.total_episodes} episodes and {obj.meta.total_frames} frames, "
+                f"but episode metadata covers {saved_episodes} episodes and {saved_frames} frames. "
+                "Repair the dataset or record in a new directory to avoid overwriting existing files."
+            )
+
         obj._encoder_threads = encoder_threads
         obj._storage_root = None
         obj.root = obj.meta.root

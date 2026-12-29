@@ -18,8 +18,10 @@
 
 import queue
 import threading
+from pathlib import Path
 
 import numpy as np
+import pyarrow.parquet as pq
 import pytest
 
 pytest.importorskip("av", reason="av is required (install lerobot[dataset])")
@@ -570,8 +572,8 @@ class TestStreamingEncoderIntegration:
         dataset.save_episode()
         dataset.finalize()
 
-    def test_multi_episode_streaming(self, tmp_path):
-        """Test recording multiple episodes with streaming encoding."""
+    def test_multi_episode_streaming(self, tmp_path: Path) -> None:
+        """A one-frame correction must have camera stats in the same batch as longer clips."""
         from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
         features = {
@@ -590,23 +592,32 @@ class TestStreamingEncoderIntegration:
             root=tmp_path / "multi_ep_test",
             use_videos=True,
             streaming_encoding=True,
+            metadata_buffer_size=3,
         )
 
-        for ep in range(3):
-            num_frames = 10 + ep * 5
+        lengths = [10, 1, 20]
+        rng = np.random.default_rng(0)
+        # H = height, W = width, C = RGB channels, A = action dimensions.
+        for ep, num_frames in enumerate(lengths):
             for _ in range(num_frames):
+                image = rng.integers(0, 255, (64, 96, 3), dtype=np.uint8)  # [H, W, C]
+                action = rng.standard_normal(2, dtype=np.float32)  # [A]
                 frame = {
-                    "observation.images.cam": np.random.randint(0, 255, (64, 96, 3), dtype=np.uint8),
-                    "action": np.random.randn(2).astype(np.float32),
+                    "observation.images.cam": image,
+                    "action": action,
                     "task": f"task_{ep}",
                 }
                 dataset.add_frame(frame)
             dataset.save_episode()
 
         assert dataset.meta.total_episodes == 3
-        assert dataset.meta.total_frames == 10 + 15 + 20
+        assert dataset.meta.total_frames == sum(lengths)
 
         dataset.finalize()
+        episodes = pq.read_table(dataset.root / "meta/episodes")
+        assert episodes["stats/observation.images.cam/count"].to_pylist() == [
+            [length * 64 * 96] for length in lengths
+        ]
 
     def test_clear_episode_buffer_cancels_streaming(self, tmp_path):
         """Test that clearing episode buffer cancels streaming encoding."""

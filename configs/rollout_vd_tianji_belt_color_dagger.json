@@ -13,7 +13,8 @@
   },
   "inference": {"type": "sync"},
   "policy": {
-    "path": "outputs/train/vd_tianji_belt_color/checkpoints/400000/pretrained_model"
+    "path": "outputs/train/vd_tianji_belt_color_dagger/checkpoints/0600000/pretrained_model",
+    "n_action_steps": 30
   },
   "robot": {
     "type": "tianji",
@@ -27,7 +28,7 @@
     "kinematics_model": "vendor/wuji-hand-teleop/src/output_devices/tianji_world_output/tianji_world_output/config/ccs_m6.MvKDCfg",
     "clear_faults_on_connect": true,
     "enable_position_control_on_connect": true,
-    "move_to_start_on_connect": true,
+    "move_to_start_on_connect": false,
     "max_target_delta_deg": 30.0,
     "enable_grippers_on_connect": true,
     "gripper_clip_tolerance_rad": 0.05,
@@ -37,8 +38,8 @@
   },
   "teleop": {"type": "bi_pico4", "output_mode": "xr", "input_timeout_s": 0.5},
   "dataset": {
-    "repo_id": "local/rollout_vd_tianji_belt_color_corrections",
-    "root": "/home/oleg/extend_lerobot/lerobot/datasets/rollout_vd_tianji_belt_color_corrections",
+    "repo_id": "local/rollout_vd_tianji_color_static",
+    "root": "/home/oleg/extend_lerobot/lerobot/datasets/rollout_vd_tianji_color_static",
     "fps": 30,
     "push_to_hub": false,
     "streaming_encoding": true,
